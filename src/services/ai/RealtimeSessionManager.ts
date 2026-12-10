@@ -1,6 +1,6 @@
 
 import WebSocket from 'ws';
-import prisma from '../../lib/prisma';
+import { createScopedPrismaClient, ScopedPrismaClient } from '../../lib/prismaScoped';
 import { TenantConfigCache, TenantConfig } from '../cache/TenantConfigCache';
 import { PromptService } from './PromptService';
 import { RetrievalService } from './RetrievalService';
@@ -11,25 +11,11 @@ import { VoiceAuditLogger, VoiceAuditRecord } from '../logger/VoiceAuditLogger';
 import { AiLogService } from '../logger/AiLogService';
 import { LeadQualificationService } from './LeadQualificationService';
 import {
-  isNoisyTranscript,
-  normalizeHindiToUrdu,
-  detectDominantLanguage,
-  computeThinkingDelay,
-  isConversationalGreeting,
-  isConversationalAffirmation,
-  contextualizeQuery,
-  detectCompetitor,
-  evaluateScopeAndRefusal,
-  isFemaleVoice,
-  buildConciseSessionInstructions,
-  isGenericMarketingTitle,
-  normalizeSidatTerms,
-  getSalesRefusalText,
-  getGreetingText,
-  getTurnCapNotice,
-  getPromptInjectionRefusal,
-  ts,
-  resolveSelectedVoice
+  isNoisyTranscript, normalizeHindiToUrdu, detectDominantLanguage, computeThinkingDelay,
+  isConversationalGreeting, isConversationalAffirmation, contextualizeQuery, detectCompetitor,
+  evaluateScopeAndRefusal, isFemaleVoice, buildConciseSessionInstructions, isGenericMarketingTitle,
+  normalizeSidatTerms, getSalesRefusalText, getGreetingText, getTurnCapNotice,
+  getPromptInjectionRefusal, ts, resolveSelectedVoice
 } from './VoicePipelineUtils';
 
 export interface VoiceSessionParams {
@@ -42,6 +28,7 @@ export interface VoiceSessionParams {
   clientIp?: string;
   voice?: string;
   interestedClientId?: string;
+  dbClient?: ScopedPrismaClient | any;
 }
 
 export class RealtimeSessionManager {
@@ -78,6 +65,7 @@ export class RealtimeSessionManager {
   private publicKey?: string;
   private slug?: string;
   private requestedVoice?: string;
+  private dbClient: ScopedPrismaClient | any = null;
 
   constructor(params: VoiceSessionParams) {
     this.socket = params.socket;
@@ -89,6 +77,7 @@ export class RealtimeSessionManager {
     this.clientIp = params.clientIp || '127.0.0.1';
     this.requestedVoice = params.voice;
     this.interestedClientId = params.interestedClientId ? parseInt(params.interestedClientId, 10) : null;
+    this.dbClient = params.dbClient || null;
   }
 
   private sendResponseCreate(payload: any) {
@@ -170,13 +159,17 @@ export class RealtimeSessionManager {
 
     if (this.sessionIdNum) {
       console.log(`[RealtimeSessionManager] Socket/Session terminating — evaluating session #${this.sessionIdNum} (tenantId: ${this.tenantConfig?.tenantId || 'auto'}, interestedClientId: ${this.interestedClientId || 'none'})`);
-      LeadQualificationService.evaluateSession(
-        this.sessionIdNum,
-        this.tenantConfig?.tenantId,
-        this.interestedClientId || undefined
-      ).catch(err => {
-        console.error('[RealtimeSessionManager] Lead qualification evaluation error:', err);
-      });
+      if (this.tenantConfig?.tenantId) {
+        const db = this.dbClient || createScopedPrismaClient({ tenantId: this.tenantConfig.tenantId, roleLevel: 'PUBLIC_WIDGET' });
+        LeadQualificationService.evaluateSession(
+          db,
+          this.sessionIdNum,
+          this.tenantConfig.tenantId,
+          this.interestedClientId || undefined
+        ).catch(err => {
+          console.error('[RealtimeSessionManager] Lead qualification evaluation error:', err);
+        });
+      }
     }
   }
 
@@ -235,9 +228,13 @@ export class RealtimeSessionManager {
 
     const { tenantId, agent } = this.tenantConfig;
 
+    if (!this.dbClient && tenantId) {
+      this.dbClient = createScopedPrismaClient({ tenantId, roleLevel: 'PUBLIC_WIDGET' });
+    }
+
     // ── Pre-flight Tenant Quota Check ───────────────────────────────────────
     if (this.sessionIdNum) {
-      const sessionCtx = await ConversationService.getSessionContext(this.sessionIdNum, tenantId);
+      const sessionCtx = await ConversationService.getSessionContext(this.dbClient, this.sessionIdNum, tenantId);
       this.dbSession = sessionCtx.dbSession;
       this.leadId = sessionCtx.leadId;
       if (!this.interestedClientId && sessionCtx.interestedClientId) {
@@ -252,7 +249,7 @@ export class RealtimeSessionManager {
       }
 
       try {
-        await prisma.visitorSession.update({
+        await this.dbClient.visitorSession.update({
           where: { id: this.sessionIdNum },
           data: { channel: 'voice' }
         });
@@ -420,7 +417,7 @@ export class RealtimeSessionManager {
       if (event.type === 'response.done') {
         console.log('\n✅ [AI RESPONSE DONE] Usage:', event.response?.usage);
         if (this.tenantConfig && this.sessionIdNum && this.aiTranscriptBuffer.trim()) {
-          await ConversationService.saveMessage({
+          await ConversationService.saveMessage(this.dbClient, {
             tenantId: this.tenantConfig.tenantId,
             agentId: this.tenantConfig.agent.id,
             sessionId: this.sessionIdNum,
@@ -460,14 +457,14 @@ export class RealtimeSessionManager {
 
           if (this.sessionIdNum) {
             const voiceCost = (promptTokens * 0.01 + completionTokens * 0.02) / 1000;
-            prisma.visitorSession.update({
+            this.dbClient.visitorSession.update({
               where: { id: this.sessionIdNum },
               data: {
                 totalInputTokens: { increment: promptTokens },
                 totalOutputTokens: { increment: completionTokens },
                 estimatedCost: { increment: voiceCost }
               }
-            }).catch(err => console.error('[RealtimeSessionManager] Failed to update VisitorSession token counts:', err));
+            }).catch((err: any) => console.error('[RealtimeSessionManager] Failed to update VisitorSession token counts:', err));
           }
 
           this.pendingTurnAudit = null;
@@ -602,7 +599,7 @@ export class RealtimeSessionManager {
 
         // Save visitor turn to DB
         if (this.sessionIdNum) {
-          await ConversationService.saveMessage({
+          await ConversationService.saveMessage(this.dbClient, {
             tenantId: this.tenantConfig.tenantId,
             agentId: this.tenantConfig.agent.id,
             sessionId: this.sessionIdNum,
@@ -665,19 +662,20 @@ export class RealtimeSessionManager {
         }
 
         // ── Intent Path B: Grounded Vector Search (RAG, topK = 4) ──────────
-        const rawThreshold = this.tenantConfig.agent.RetrievalConfig?.similarityThreshold ?? 0.35;
-        const threshold = Math.max(rawThreshold, 0.35);
+        const threshold = this.tenantConfig.agent.RetrievalConfig?.similarityThreshold ?? 0.35;
         const searchQuery = contextualizeQuery(userSpeech, this.lastUserTurn);
-        const normalizedQuery = normalizeSidatTerms(searchQuery);
-        console.log(`[RetrievalService] Normalized query for embedding: "${normalizedQuery}"`);
 
         let retrieval: any;
         try {
+          const db = this.dbClient || (this.tenantConfig?.tenantId ? createScopedPrismaClient({ tenantId: this.tenantConfig.tenantId, roleLevel: 'PUBLIC_WIDGET' }) : null);
           retrieval = await RetrievalService.search(
             this.tenantConfig.tenantId,
-            normalizedQuery,
+            searchQuery,
             4,
             threshold,
+            1000,
+            this.tenantConfig.agent?.knowledgeBaseId || null,
+            db
           );
         } catch (searchErr) {
           console.error('[RealtimeSessionManager] RetrievalService.search threw error:', searchErr);
@@ -692,24 +690,8 @@ export class RealtimeSessionManager {
           };
         }
 
-        if (
-          !retrieval ||
-          !retrieval.chunks ||
-          retrieval.chunks.length === 0 ||
-          (retrieval.topSimilarity ?? 0) < threshold
-        ) {
-          if (retrieval) {
-            retrieval.fallbackTriggered = true;
-          }
-        }
-
-        // Title-similarity check: if top chunk's title is < 20 chars or contains generic marketing terms, treat as fallback
-        if (retrieval.chunks && retrieval.chunks.length > 0) {
-          const topTitle = (retrieval.chunks[0].sourceTitle || '').trim();
-          if (isGenericMarketingTitle(topTitle)) {
-            console.log(`[RealtimeSessionManager] Top chunk title is generic/short ("${topTitle}") — treating as fallback`);
-            retrieval.fallbackTriggered = true;
-          }
+        if (retrieval && (!retrieval.chunks || retrieval.chunks.length === 0)) {
+          retrieval.fallbackTriggered = true;
         }
 
         this.lastUserTurn = userSpeech;
@@ -751,7 +733,7 @@ export class RealtimeSessionManager {
       // Flush any pending AI transcript buffer before concluding session
       if (this.tenantConfig && this.sessionIdNum && this.aiTranscriptBuffer.trim()) {
         try {
-          await ConversationService.saveMessage({
+          await ConversationService.saveMessage(this.dbClient, {
             tenantId: this.tenantConfig.tenantId,
             agentId: this.tenantConfig.agent.id,
             sessionId: this.sessionIdNum,

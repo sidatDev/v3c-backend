@@ -4,6 +4,7 @@ import { AiLogService } from '../logger/AiLogService';
 import { MeteringService } from '../billing/MeteringService';
 import { XPayService } from '../billing/XPayService';
 import { ByokRouterService, ByokKeySource } from './ByokRouterService';
+import { ScopedPrismaClient } from '../../lib/prismaScoped';
 
 export interface CompletionRequest {
   model?: string;
@@ -14,6 +15,7 @@ export interface CompletionRequest {
   agentId?: string;
   sessionId?: string | number;
   mode?: 'chat' | 'voice';
+  dbClient?: ScopedPrismaClient | any;
 }
 
 export interface CompletionResponse {
@@ -102,7 +104,8 @@ export class AiGateway {
               request.agentId || null,
               model,
               promptTokens,
-              completionTokens
+              completionTokens,
+              request.dbClient
             );
           } catch (meterErr: any) {
             console.warn('[AiGateway] Metering record error:', meterErr?.message || meterErr);

@@ -2,6 +2,7 @@
  * RealtimeHub.ts
  * Tenant-scoped WebSocket broadcast hub for Phase 4 Live Human Takeover,
  * Escalation Alerts, Silent-Listener Updates, and CSAT notifications.
+ * Enforces department and agent isolation on real-time subscriptions.
  */
 
 import WebSocket from 'ws';
@@ -20,27 +21,45 @@ export interface RealtimeEventMessage {
   payload: Record<string, any>;
 }
 
+export interface ClientMetadata {
+  socket: WebSocket;
+  userId?: number;
+  roleLevel?: string;
+  departmentId?: string | null;
+}
+
 export class RealtimeHub {
-  private static clients = new Map<string, Set<WebSocket>>();
+  private static clients = new Map<string, Set<ClientMetadata>>();
 
   /**
-   * Registers an active WebSocket connection under a tenantId.
+   * Registers an active WebSocket connection under a tenantId with optional user context.
    */
-  static registerClient(tenantId: string, socket: WebSocket): void {
+  static registerClient(
+    tenantId: string,
+    socket: WebSocket,
+    metadata?: { userId?: number; roleLevel?: string; departmentId?: string | null }
+  ): void {
     if (!tenantId) return;
 
     let tenantSet = this.clients.get(tenantId);
     if (!tenantSet) {
-      tenantSet = new Set<WebSocket>();
+      tenantSet = new Set<ClientMetadata>();
       this.clients.set(tenantId, tenantSet);
     }
 
-    tenantSet.add(socket);
+    const clientEntry: ClientMetadata = {
+      socket,
+      userId: metadata?.userId,
+      roleLevel: metadata?.roleLevel,
+      departmentId: metadata?.departmentId,
+    };
+
+    tenantSet.add(clientEntry);
 
     const cleanup = () => {
       const currentSet = this.clients.get(tenantId);
       if (currentSet) {
-        currentSet.delete(socket);
+        currentSet.delete(clientEntry);
         if (currentSet.size === 0) {
           this.clients.delete(tenantId);
         }
@@ -68,7 +87,8 @@ export class RealtimeHub {
   }
 
   /**
-   * Broadcasts an event to all connected admin clients for a specific tenant.
+   * Broadcasts an event to connected clients for a specific tenant,
+   * enforcing role, department, and assigned-agent filtering.
    */
   static broadcast(
     tenantId: string,
@@ -89,11 +109,38 @@ export class RealtimeHub {
 
     const raw = JSON.stringify(message);
 
-    for (const socket of tenantSet) {
+    for (const client of tenantSet) {
       try {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(raw);
+        if (client.socket.readyState !== WebSocket.OPEN) continue;
+
+        // 1. Agent isolation: L4 agent only receives events for sessions assigned to them
+        if (client.roleLevel === 'L4_AGENT') {
+          if (
+            payload.assignedUserId !== undefined &&
+            payload.assignedUserId !== client.userId
+          ) {
+            continue;
+          }
+          if (
+            payload.agentId !== undefined &&
+            payload.agentId !== client.userId
+          ) {
+            continue;
+          }
         }
+
+        // 2. Department isolation: L3 manager only receives events for their department
+        if (client.roleLevel === 'L3_DEPARTMENT') {
+          if (
+            payload.departmentId &&
+            client.departmentId &&
+            payload.departmentId !== client.departmentId
+          ) {
+            continue;
+          }
+        }
+
+        client.socket.send(raw);
       } catch (err) {
         console.warn(`[RealtimeHub] Failed to send ${event} to client:`, err);
       }

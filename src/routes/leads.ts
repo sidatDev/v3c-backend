@@ -1,5 +1,4 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
-import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { parsePagination, formatPaginatedResponse } from '../utils/pagination';
 import { AppError } from '../middleware/error';
@@ -10,6 +9,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
   // @route   GET /api/leads/interested
   // @desc    Get paginated list of Interested Clients for the authenticated tenant (or all for super_admin)
   fastify.get('/interested', { preHandler: [protect] }, async (request, reply) => {
+    const db = request.prisma;
     const user = request.user!;
     const query = (request.query as any) || {};
 
@@ -21,7 +21,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
     if (query.tenantId && query.tenantId !== 'all') {
       whereCondition.tenantId = query.tenantId;
     } else if (query.slug && query.slug !== 'all') {
-      const t = await prisma.tenant.findFirst({ where: { slug: query.slug } });
+      const t = await db.tenant.findFirst({ where: { slug: query.slug } });
       if (t) whereCondition.tenantId = t.id;
     }
 
@@ -91,11 +91,11 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       ];
     }
 
-    const scopedWhere = applyTenantScope(whereCondition, user);
+    const scopedWhere = applyTenantScope(whereCondition, user, 'InterestedClient');
 
     const [total, items] = await Promise.all([
-      prisma.interestedClient.count({ where: scopedWhere }),
-      prisma.interestedClient.findMany({
+      db.interestedClient.count({ where: scopedWhere }),
+      db.interestedClient.findMany({
         where: scopedWhere,
         skip,
         take: limit,
@@ -125,7 +125,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       })
     ]);
 
-    const sanitizedItems = items.map(item => ({
+    const sanitizedItems = items.map((item: any) => ({
       ...item,
       PotentialClient: item.PotentialClient?.isDeleted ? null : item.PotentialClient
     }));
@@ -136,6 +136,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
   // @route   GET /api/leads/potential
   // @desc    Get paginated list of Potential Clients (AI Qualified) for tenant (or all for super_admin)
   fastify.get('/potential', { preHandler: [protect] }, async (request, reply) => {
+    const db = request.prisma;
     const user = request.user!;
     const query = (request.query as any) || {};
 
@@ -147,7 +148,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
     if (query.tenantId && query.tenantId !== 'all') {
       whereCondition.tenantId = query.tenantId;
     } else if (query.slug && query.slug !== 'all') {
-      const t = await prisma.tenant.findFirst({ where: { slug: query.slug } });
+      const t = await db.tenant.findFirst({ where: { slug: query.slug } });
       if (t) whereCondition.tenantId = t.id;
     }
 
@@ -216,11 +217,11 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       ];
     }
 
-    const scopedWhere = applyTenantScope(whereCondition, user);
+    const scopedWhere = applyTenantScope(whereCondition, user, 'PotentialClient');
 
     const [total, items] = await Promise.all([
-      prisma.potentialClient.count({ where: scopedWhere }),
-      prisma.potentialClient.findMany({
+      db.potentialClient.count({ where: scopedWhere }),
+      db.potentialClient.findMany({
         where: scopedWhere,
         skip,
         take: limit,
@@ -251,6 +252,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
   // @route   GET /api/leads/:id/conversations
   // @desc    Get full chat history transcript for an Interested Client
   fastify.get('/:id/conversations', { preHandler: [protect] }, async (request, reply) => {
+    const db = request.prisma;
     const user = request.user!;
 
     const { id } = request.params as { id: string };
@@ -260,9 +262,9 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       throw new AppError('Invalid client ID', 400);
     }
 
-    const scopedWhere = applyTenantScope({ id: clientId, isDeleted: false }, user);
+    const scopedWhere = applyTenantScope({ id: clientId, isDeleted: false }, user, 'InterestedClient');
 
-    const client = await prisma.interestedClient.findFirst({
+    const client = await db.interestedClient.findFirst({
       where: scopedWhere,
       include: {
         PotentialClient: true,
@@ -280,7 +282,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
     }
 
     // Query messages linked directly to interestedClientId OR through visitorSessionId
-    const messages = await prisma.conversation.findMany({
+    const messages = await db.conversation.findMany({
       where: {
         OR: [
           { interestedClientId: client.id },
@@ -308,7 +310,12 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
   // @route   DELETE /api/leads/interested/:id
   // @desc    Soft delete an Interested Client and cascade to associated PotentialClient
   fastify.delete('/interested/:id', { preHandler: [protect] }, async (request, reply) => {
+    const db = request.prisma;
     const user = request.user!;
+    const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+    if (roleLevel === 'L4_AGENT') {
+      throw new AppError('Access denied: Agents cannot delete leads', 403);
+    }
     const { id } = request.params as { id: string };
     const clientId = parseInt(id, 10);
 
@@ -316,9 +323,9 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       throw new AppError('Invalid client ID', 400);
     }
 
-    const scopedWhere = applyTenantScope({ id: clientId, isDeleted: false }, user);
+    const scopedWhere = applyTenantScope({ id: clientId, isDeleted: false }, user, 'InterestedClient');
 
-    const existing = await prisma.interestedClient.findFirst({
+    const existing = await db.interestedClient.findFirst({
       where: scopedWhere
     });
 
@@ -326,7 +333,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       throw new AppError('Client record not found or access denied', 404);
     }
 
-    await prisma.$transaction(async (tx) => {
+    await db.$scopedTransaction(async (tx: any) => {
       // Soft-delete associated PotentialClient
       await tx.potentialClient.updateMany({
         where: { interestedClientId: clientId, isDeleted: false },
@@ -350,7 +357,12 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
   // @route   DELETE /api/leads/potential/:id
   // @desc    Soft delete a Potential Client qualification record
   fastify.delete('/potential/:id', { preHandler: [protect] }, async (request, reply) => {
+    const db = request.prisma;
     const user = request.user!;
+    const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+    if (roleLevel === 'L4_AGENT') {
+      throw new AppError('Access denied: Agents cannot delete leads', 403);
+    }
     const { id } = request.params as { id: string };
     const potentialClientId = parseInt(id, 10);
 
@@ -358,9 +370,9 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       throw new AppError('Invalid potential client ID', 400);
     }
 
-    const scopedWhere = applyTenantScope({ id: potentialClientId, isDeleted: false }, user);
+    const scopedWhere = applyTenantScope({ id: potentialClientId, isDeleted: false }, user, 'PotentialClient');
 
-    const existing = await prisma.potentialClient.findFirst({
+    const existing = await db.potentialClient.findFirst({
       where: scopedWhere
     });
 
@@ -368,7 +380,7 @@ export default async function leadsRoutes(fastify: FastifyInstance, options: Fas
       throw new AppError('Potential client record not found or access denied', 404);
     }
 
-    await prisma.potentialClient.update({
+    await db.potentialClient.update({
       where: { id: potentialClientId },
       data: { isDeleted: true }
     });

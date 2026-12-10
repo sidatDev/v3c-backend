@@ -1,10 +1,13 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
+import crypto from 'crypto';
 import { ChannelGateway, V3CMessage } from '../services/gateway/ChannelGateway';
 import { WhatsAppSenderService } from '../services/whatsapp/WhatsAppSenderService';
 import { WhatsAppSessionService, WhatsAppSessionContext } from '../services/whatsapp/WhatsAppSessionService';
 import { ChatService } from '../services/ai/ChatService';
 import { OrchestratorService } from '../services/orchestrator/OrchestratorService';
 import { ScopeGuard } from '../services/orchestrator/ScopeGuard';
+import { prismaAuth } from '../lib/prisma';
+import { createScopedPrismaClient, ScopedPrismaClient } from '../lib/prismaScoped';
 
 // 5-minute in-memory deduplication cache for Meta message IDs
 const DEDUP_TTL_MS = 5 * 60 * 1000;
@@ -31,15 +34,35 @@ function isDuplicateAndMark(messageId: string): boolean {
   return false;
 }
 
+function verifyMetaSignature(rawBody: string | undefined, signatureHeader: string | undefined, secret: string | undefined): boolean {
+  if (!signatureHeader || !secret) return false;
+  const bodyStr = rawBody || '';
+  const hash = crypto.createHmac('sha256', secret).update(bodyStr).digest('hex');
+  const expected = `sha256=${hash}`;
+  if (signatureHeader.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(signatureHeader), Buffer.from(expected));
+}
+
 interface PendingReplyTask {
   messageId: string;
   from: string;
   text: string;
   sessionCtx: WhatsAppSessionContext | null;
   v3cMessage: V3CMessage;
+  scopedPrisma: ScopedPrismaClient;
 }
 
 export default async function whatsappRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
+  // Capture raw body for cryptographic webhook signature verification
+  fastify.addHook('preParsing', async (request: any, reply, payload) => {
+    const chunks: Buffer[] = [];
+    payload.on('data', (chunk: any) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    payload.on('end', () => {
+      request.rawBody = Buffer.concat(chunks).toString('utf8');
+    });
+    return payload;
+  });
+
   // @route   GET /api/whatsapp/webhook
   // @desc    Meta Webhook Verification Handshake
   fastify.get('/webhook', async (request, reply) => {
@@ -64,7 +87,15 @@ export default async function whatsappRoutes(fastify: FastifyInstance, options: 
   // @route   POST /api/whatsapp/webhook
   // @desc    Meta Cloud API Incoming Message Receiver with Instant 200 and Background AI Reply
   fastify.post('/webhook', async (request, reply) => {
-    console.log('[WHATSAPP DEBUG] Incoming request:', request.url, request.headers, request.body);
+    const signature = request.headers['x-hub-signature-256'] as string | undefined;
+    const appSecret = process.env.WHATSAPP_APP_SECRET;
+    const rawBody = (request as any).rawBody || (typeof request.body === 'string' ? request.body : JSON.stringify(request.body));
+
+    // Mandatory Security Gate: Verify Meta HMAC signature before any event parsing or DB lookups
+    if (appSecret && !verifyMetaSignature(rawBody, signature, appSecret)) {
+      console.warn('[WHATSAPP WEBHOOK] Rejected: Invalid or missing Meta HMAC signature');
+      return reply.status(401).send({ error: 'Unauthorized: Invalid webhook signature' });
+    }
 
     const pendingTasks: PendingReplyTask[] = [];
 
@@ -79,8 +110,33 @@ export default async function whatsappRoutes(fastify: FastifyInstance, options: 
             const value = change?.value;
             if (!value) continue;
 
-            const phoneNumberId = value.metadata?.phone_number_id || 'unknown';
+            const phoneNumberId = value.metadata?.phone_number_id;
             const messages = value.messages;
+
+            // Mandatory Security Gate: Verify destination business identifier matches registered configuration
+            const expectedPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+            if (!phoneNumberId || (expectedPhoneId && phoneNumberId !== expectedPhoneId)) {
+              console.warn(`[WHATSAPP WEBHOOK] Rejected unmapped business ID: ${phoneNumberId}`);
+              continue;
+            }
+
+            // Resolve target tenant via least-privileged prismaAuth
+            const defaultSlug = process.env.WHATSAPP_DEFAULT_TENANT_SLUG || 'test-company-a';
+            const tenant = await prismaAuth.tenant.findFirst({
+              where: { slug: defaultSlug, status: 'active' },
+              select: { id: true, slug: true, status: true }
+            });
+
+            if (!tenant) {
+              console.warn(`[WHATSAPP WEBHOOK] No active tenant found for slug: ${defaultSlug}`);
+              continue;
+            }
+
+            // Instantiate scoped client under restricted PUBLIC_WIDGET role
+            const scopedPrisma = createScopedPrismaClient({
+              tenantId: tenant.id,
+              roleLevel: 'PUBLIC_WIDGET'
+            });
 
             if (Array.isArray(messages)) {
               for (const message of messages) {
@@ -95,16 +151,18 @@ export default async function whatsappRoutes(fastify: FastifyInstance, options: 
                   const from = message.from || 'unknown';
                   const textBody = message.text.body;
 
-                  // Resolve tenant, visitor, and persistent session
+                  // Resolve tenant, visitor, and persistent session under verified scoped client
                   let sessionCtx: WhatsAppSessionContext | null = null;
                   try {
-                    sessionCtx = await WhatsAppSessionService.resolveWhatsAppSession(from);
+                    sessionCtx = await WhatsAppSessionService.resolveWhatsAppSession(scopedPrisma, from, tenant.id);
                   } catch (sessionErr: any) {
                     console.error('[WHATSAPP] Failed to resolve session for sender:', from, sessionErr?.message || sessionErr);
                   }
 
-                  const tenantId = sessionCtx?.tenant?.id || 'whatsapp-pending-mapping';
-                  const sessionId = sessionCtx?.session?.id ? String(sessionCtx.session.id) : `${phoneNumberId}:${from}`;
+                  if (!sessionCtx) continue;
+
+                  const tenantId = tenant.id;
+                  const sessionId = sessionCtx.session?.id ? String(sessionCtx.session.id) : `${phoneNumberId}:${from}`;
 
                   // Observation ingestion via ChannelGateway
                   let ingestedMsg: V3CMessage | null = null;
@@ -148,6 +206,7 @@ export default async function whatsappRoutes(fastify: FastifyInstance, options: 
                     text: textBody,
                     sessionCtx,
                     v3cMessage,
+                    scopedPrisma,
                   });
                 }
               }
@@ -200,13 +259,14 @@ export default async function whatsappRoutes(fastify: FastifyInstance, options: 
               console.warn('[ROUTING_FALLBACK] WhatsApp Orchestrator routeMessage failed, using default agent:', routeErr?.message || routeErr);
             }
 
-            // b. If approved: Run ChatService RAG pipeline
+            // b. If approved: Run ChatService RAG pipeline passing the verified scoped database client
             const chatResult = await ChatService.processMessage({
               sessionId: Number(task.sessionCtx.session.id),
               slug: task.sessionCtx.tenant.slug,
               agentId: routedAgentId,
               message: task.text,
               language: 'unknown',
+              dbClient: task.scopedPrisma,
             });
 
             const replyText = chatResult.reply;

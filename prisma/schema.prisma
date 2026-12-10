@@ -691,6 +691,7 @@ model Tenant {
   Lead                   Lead[]
   Note                   Note[]
   PaymentMethod          PaymentMethod[]
+  PaymentIdempotencyLedger PaymentIdempotencyLedger[]
   Persona                Persona[]
   Plan                   Plan[]
   Product                Product[]
@@ -1275,6 +1276,44 @@ model Usage {
   @@index([tenantId])
   @@index([createdAt])
 }
+
+enum PaymentLedgerStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  REFUNDED
+}
+
+model PaymentIdempotencyLedger {
+  id                    String              @id @default(cuid())
+  tenantId              String
+  paymentIntentId       String              @unique
+  provider              String              @default("xpay")
+  providerTransactionId String?
+  bundleId              String
+  bundleName            String
+  amountPkr             Int
+  currency              String              @default("PKR")
+  tokens                Int
+  paymentMethod         String              @default("card")
+  status                PaymentLedgerStatus @default(PENDING)
+  signatureHash         String?
+  payloadHash           String?
+  metadata              Json?
+  processedAt           DateTime?
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  Tenant                Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerTransactionId], name: "provider_tx_uniq")
+  @@index([tenantId])
+  @@index([status])
+  @@index([createdAt])
+}
+
 
 
 

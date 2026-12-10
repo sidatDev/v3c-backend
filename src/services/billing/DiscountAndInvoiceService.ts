@@ -1,6 +1,8 @@
 import { randomUUID } from 'crypto';
-import prisma from '../../lib/prisma';
+import { ScopedPrismaClient, BillingDbContext } from '../../lib/prismaScoped';
+import { AppError } from '../../middleware/error';
 import { XPayService } from './XPayService';
+import { EnterpriseInvoiceManager } from './EnterpriseInvoiceManager';
 
 export type DiscountType =
   | 'percentage'
@@ -45,6 +47,35 @@ export interface EnterpriseInvoiceRecord {
 const DISCOUNTS_CONFIG_KEY = 'v3c_billing_discounts_v1';
 const INVOICES_CONFIG_KEY = 'v3c_enterprise_invoices_v1';
 const SELF_SERVE_THRESHOLD_PKR = 100_000;
+
+/**
+ * Validates that a trusted ScopedPrismaClient is provided and matches tenant context.
+ * Fails closed if context is missing or forged.
+ */
+function validateDbClient(tenantId: string, db?: any): void {
+  if (!tenantId || typeof tenantId !== 'string' || !tenantId.trim()) {
+    console.warn('[DISCOUNT] Aborted: missing or invalid tenantId context');
+    throw new AppError('Tenant context is required', 400);
+  }
+
+  if (!db || !db.configuration || typeof db.configuration.findFirst !== 'function') {
+    console.warn(`[DISCOUNT] Aborted: missing trusted ScopedPrismaClient context for tenant ${tenantId}`);
+    throw new AppError('Trusted database context is required', 403);
+  }
+
+  const boundTenantId = db.tenantId ?? db.rlsContext?.tenantId ?? db.$rlsContext?.tenantId;
+  if (!boundTenantId) {
+    console.warn(`[DISCOUNT] Security violation: Database client has no validated tenant identity for tenant ${tenantId}`);
+    throw new AppError('Trusted scoped database context with validated tenant identity is required', 403);
+  }
+
+  if (boundTenantId !== tenantId) {
+    console.warn(
+      `[DISCOUNT] Security violation: Tenant context mismatch. Caller attempted to access tenant ${tenantId} using client bound to ${boundTenantId}`
+    );
+    throw new AppError('Cross-tenant access denied: Client context mismatch', 403);
+  }
+}
 
 export class DiscountAndInvoiceService {
   private static getDefaultDiscounts(): DiscountRule[] {
@@ -96,13 +127,15 @@ export class DiscountAndInvoiceService {
     ];
   }
 
-  static async getDiscounts(tenantId: string): Promise<DiscountRule[]> {
-    const cfg = await prisma.configuration.findFirst({
+  static async getDiscounts(tenantId: string, db?: ScopedPrismaClient | any): Promise<DiscountRule[]> {
+    validateDbClient(tenantId, db);
+
+    const cfg = await db.configuration.findFirst({
       where: { tenantId, key: DISCOUNTS_CONFIG_KEY },
     });
     if (!cfg) {
       const defaults = this.getDefaultDiscounts();
-      await this.saveDiscounts(tenantId, defaults);
+      await this.saveDiscounts(tenantId, defaults, db);
       return defaults;
     }
     try {
@@ -113,17 +146,23 @@ export class DiscountAndInvoiceService {
     }
   }
 
-  private static async saveDiscounts(tenantId: string, rules: DiscountRule[]): Promise<void> {
-    const existing = await prisma.configuration.findFirst({
+  private static async saveDiscounts(
+    tenantId: string,
+    rules: DiscountRule[],
+    db?: ScopedPrismaClient | any
+  ): Promise<void> {
+    validateDbClient(tenantId, db);
+
+    const existing = await db.configuration.findFirst({
       where: { tenantId, key: DISCOUNTS_CONFIG_KEY },
     });
     if (existing) {
-      await prisma.configuration.update({
+      await db.configuration.update({
         where: { id: existing.id },
         data: { value: JSON.stringify(rules), updatedAt: new Date() },
       });
     } else {
-      await prisma.configuration.create({
+      await db.configuration.create({
         data: {
           tenantId,
           key: DISCOUNTS_CONFIG_KEY,
@@ -134,48 +173,25 @@ export class DiscountAndInvoiceService {
     }
   }
 
-  static async getInvoices(tenantId: string): Promise<EnterpriseInvoiceRecord[]> {
-    const cfg = await prisma.configuration.findFirst({
-      where: { tenantId, key: INVOICES_CONFIG_KEY },
-    });
-    if (!cfg) return [];
-    try {
-      const parsed = JSON.parse(cfg.value || '[]');
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
+  static async getInvoices(tenantId: string, db?: ScopedPrismaClient | any): Promise<EnterpriseInvoiceRecord[]> {
+    return EnterpriseInvoiceManager.getInvoices(tenantId, db);
   }
 
   private static async saveInvoices(
     tenantId: string,
-    invoices: EnterpriseInvoiceRecord[]
+    invoices: EnterpriseInvoiceRecord[],
+    db?: ScopedPrismaClient | any
   ): Promise<void> {
-    const existing = await prisma.configuration.findFirst({
-      where: { tenantId, key: INVOICES_CONFIG_KEY },
-    });
-    if (existing) {
-      await prisma.configuration.update({
-        where: { id: existing.id },
-        data: { value: JSON.stringify(invoices), updatedAt: new Date() },
-      });
-    } else {
-      await prisma.configuration.create({
-        data: {
-          tenantId,
-          key: INVOICES_CONFIG_KEY,
-          value: JSON.stringify(invoices),
-          updatedAt: new Date(),
-        },
-      });
-    }
+    return EnterpriseInvoiceManager.saveInvoices(tenantId, invoices, db);
   }
 
-  static async getOverview(tenantId: string) {
+  static async getOverview(tenantId: string, db?: ScopedPrismaClient | any) {
+    validateDbClient(tenantId, db);
+
     const [discounts, invoices, quota] = await Promise.all([
-      this.getDiscounts(tenantId),
-      this.getInvoices(tenantId),
-      XPayService.getQuotaStatus(tenantId),
+      this.getDiscounts(tenantId, db),
+      this.getInvoices(tenantId, db),
+      XPayService.getQuotaStatus(tenantId, db),
     ]);
     return {
       selfServeThresholdPkr: SELF_SERVE_THRESHOLD_PKR,
@@ -188,7 +204,9 @@ export class DiscountAndInvoiceService {
 
   /**
    * Creates a new discount rule (`percentage`, `volume`, `loyalty`, `group_code`, or `trial_credit`).
-   * If type === 'trial_credit', immediately credits the free trial tokens to the tenant's balance.
+   * Validates date window, enforces group scope authorization, and writes immutable AuditLog under RLS.
+   * Wave 4 Batch 4D: For trial_credit, executes atomic db.$scopedTransaction with Tenant tuple lock,
+   * normalized discount code identity, deterministic AuditLog idempotency key, and committed record verification.
    */
   static async createDiscountRule(
     tenantId: string,
@@ -200,24 +218,218 @@ export class DiscountAndInvoiceService {
       bonusTrialTokens?: number;
       minOrderPkr?: number;
       validDays?: number;
+      validFrom?: string;
+      validUntil?: string;
       appliedBy?: string;
       notes?: string;
-    }
+      userGroupId?: string | null;
+    },
+    db?: ScopedPrismaClient | any
   ): Promise<DiscountRule> {
-    const discounts = await this.getDiscounts(tenantId);
-    const now = new Date();
-    const validDays = Math.max(1, Number(input.validDays || 90));
-    const until = new Date(now.getTime() + validDays * 24 * 60 * 60 * 1000);
+    validateDbClient(tenantId, db);
 
+    if (!input.code || typeof input.code !== 'string' || !input.code.trim()) {
+      throw new AppError('Discount code is required', 400);
+    }
+    const normalizedCode = input.code.trim().toUpperCase();
+
+    // Blueprint 6.5-DIS-04: Group discount scope enforcement
+    if (input.type === 'group_code') {
+      const effectiveGroup = input.userGroupId || (db as any).rlsContext?.groupId;
+      if (!effectiveGroup) {
+        throw new AppError('Group discount rule creation denied: Tenant does not belong to a conglomerate group', 403);
+      }
+    }
+
+    const now = new Date();
+    const from = input.validFrom ? new Date(input.validFrom) : now;
+    const validDays = Math.max(1, Number(input.validDays || 90));
+    const until = input.validUntil
+      ? new Date(input.validUntil)
+      : new Date(now.getTime() + validDays * 24 * 60 * 60 * 1000);
+
+    if (until.getTime() <= from.getTime()) {
+      throw new AppError('Invalid discount dates: validUntil must be after validFrom', 400);
+    }
+
+    // Wave 4 Batch 4D: Dedicated Atomic Path for trial_credit
+    if (input.type === 'trial_credit') {
+      const bonusTokens = Math.max(0, Math.floor(Number(input.bonusTrialTokens || 0)));
+      if (bonusTokens <= 0) {
+        throw new AppError('bonusTrialTokens must be a positive integer for trial_credit', 400);
+      }
+      if (bonusTokens > 10_000_000) {
+        throw new AppError('bonusTrialTokens exceeds maximum single credit limit of 10,000,000 tokens', 400);
+      }
+
+      if (!db || typeof db.$scopedTransaction !== 'function') {
+        throw new AppError(
+          'Scoped transaction client ($scopedTransaction) is required for atomic trial_credit creation',
+          403
+        );
+      }
+
+      const auditId = `audit_trial_credit_${tenantId}_${normalizedCode}`;
+
+      const createdRule = await db.$scopedTransaction(async (tx: any) => {
+        // 1. Lock Tenant row first (consistent per-tenant lock ordering matching payment confirmation)
+        const lockedTenant: any[] = await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id = ${tenantId} FOR UPDATE`;
+        if (!lockedTenant || lockedTenant.length === 0) {
+          throw new AppError(`Tenant not found or could not be locked: ${tenantId}`, 404);
+        }
+
+        // 2. Duplicate Check: verify committed credit records
+        const existingAudit = await tx.auditLog.findUnique({
+          where: { id: auditId },
+        });
+
+        const cfg = await tx.configuration.findFirst({
+          where: { tenantId, key: DISCOUNTS_CONFIG_KEY },
+        });
+        let existingDiscounts: DiscountRule[] = [];
+        if (cfg?.value) {
+          try {
+            const parsed = JSON.parse(cfg.value);
+            if (Array.isArray(parsed)) existingDiscounts = parsed;
+          } catch (_) {}
+        }
+        const duplicateRule = existingDiscounts.find(
+          (d) => d.code.toUpperCase() === normalizedCode && d.type === 'trial_credit'
+        );
+
+        if (existingAudit && duplicateRule) {
+          // Committed credit record is verified: idempotent success
+          return duplicateRule;
+        }
+        if (existingAudit || duplicateRule) {
+          throw new AppError(
+            `Trial credit code "${normalizedCode}" already has a committed record or collision for tenant ${tenantId}. Cannot grant duplicate credits.`,
+            409
+          );
+        }
+
+        // 3. Construct and persist DiscountRule under tx
+        const rule: DiscountRule = {
+          id: `dsc_${randomUUID().slice(0, 8)}`,
+          code: normalizedCode,
+          type: 'trial_credit',
+          percentageOff: 0,
+          flatAmountOffPkr: 0,
+          bonusTrialTokens: bonusTokens,
+          minOrderPkr: 0,
+          validFrom: from.toISOString(),
+          validUntil: until.toISOString(),
+          appliedBy: input.appliedBy || 'Sidat Super User',
+          notes: input.notes || 'Trial credit applied',
+          active: true,
+        };
+        existingDiscounts.unshift(rule);
+
+        if (cfg) {
+          await tx.configuration.update({
+            where: { id: cfg.id },
+            data: { value: JSON.stringify(existingDiscounts), updatedAt: new Date() },
+          });
+        } else {
+          await tx.configuration.create({
+            data: {
+              tenantId,
+              key: DISCOUNTS_CONFIG_KEY,
+              value: JSON.stringify(existingDiscounts),
+              updatedAt: new Date(),
+            },
+          });
+        }
+
+        // 4. Update Token Quota atomically under tx
+        const quotaCfgRow = await tx.configuration.findFirst({
+          where: { tenantId, key: 'billing_token_quota' },
+        });
+        let quotaData = {
+          baseTokenLimit: 500_000,
+          bonusTokens: 0,
+          hardStopEnabled: true,
+          lastAlertLevel: 'normal',
+          transactions: [] as any[],
+        };
+        if (quotaCfgRow?.value) {
+          try {
+            quotaData = { ...quotaData, ...JSON.parse(quotaCfgRow.value) };
+          } catch (_) {}
+        }
+        quotaData.bonusTokens += bonusTokens;
+
+        if (quotaCfgRow) {
+          await tx.configuration.update({
+            where: { id: quotaCfgRow.id },
+            data: { value: JSON.stringify(quotaData), updatedAt: new Date() },
+          });
+        } else {
+          await tx.configuration.create({
+            data: {
+              tenantId,
+              key: 'billing_token_quota',
+              value: JSON.stringify(quotaData),
+              updatedAt: new Date(),
+            },
+          });
+        }
+
+        // 5. Insert deterministic AuditLog record with primary key auditId
+        await tx.auditLog.create({
+          data: {
+            id: auditId,
+            tenantId,
+            action: 'TRIAL_CREDIT_GRANTED',
+            resourceType: 'DiscountRule',
+            resourceId: rule.id,
+            details: {
+              ruleId: rule.id,
+              code: normalizedCode,
+              bonusTrialTokens: bonusTokens,
+              appliedBy: rule.appliedBy,
+              creditedAt: new Date().toISOString(),
+            },
+            createdAt: new Date(),
+          },
+        });
+
+        // 6. Workspace Notification
+        try {
+          await tx.notification.create({
+            data: {
+              tenantId,
+              type: 'BILLING_TRIAL_CREDIT',
+              title: 'Trial Credit Applied',
+              message: `Workspace received ${bonusTokens.toLocaleString()} bonus tokens via promo code "${normalizedCode}".`,
+              metadata: {
+                code: normalizedCode,
+                bonusTokens,
+                newBalance: quotaData.bonusTokens,
+              },
+            },
+          });
+        } catch (notifErr: any) {
+          console.warn('[DISCOUNT] Notification recording warning:', notifErr?.message || notifErr);
+        }
+
+        return rule;
+      });
+
+      return createdRule;
+    }
+
+    // Standard Non-Monetary Discount Rule Creation
+    const discounts = await this.getDiscounts(tenantId, db);
     const rule: DiscountRule = {
       id: `dsc_${randomUUID().slice(0, 8)}`,
-      code: input.code.trim().toUpperCase(),
+      code: normalizedCode,
       type: input.type || 'percentage',
       percentageOff: Math.min(100, Math.max(0, Number(input.percentageOff || 0))),
       flatAmountOffPkr: Math.max(0, Number(input.flatAmountOffPkr || 0)),
-      bonusTrialTokens: Math.max(0, Number(input.bonusTrialTokens || 0)),
+      bonusTrialTokens: 0,
       minOrderPkr: Math.max(0, Number(input.minOrderPkr || 0)),
-      validFrom: now.toISOString(),
+      validFrom: from.toISOString(),
       validUntil: until.toISOString(),
       appliedBy: input.appliedBy || 'Sidat Super User',
       notes: input.notes || `${input.type} discount applied`,
@@ -225,12 +437,32 @@ export class DiscountAndInvoiceService {
     };
 
     discounts.unshift(rule);
-    await this.saveDiscounts(tenantId, discounts);
+    await this.saveDiscounts(tenantId, discounts, db);
 
-    if (rule.type === 'trial_credit' && rule.bonusTrialTokens > 0) {
-      const quotaCfg = await XPayService.loadTenantQuotaConfig(tenantId);
-      quotaCfg.bonusTokens += rule.bonusTrialTokens;
-      await XPayService.saveTenantQuotaConfig(tenantId, quotaCfg);
+    // Immutable Audit Log write under PostgreSQL RLS
+    if (db.auditLog && typeof db.auditLog.create === 'function') {
+      await db.auditLog
+        .create({
+          data: {
+            id: randomUUID(),
+            tenantId,
+            action: 'DISCOUNT_RULE_CREATED',
+            resourceType: 'DiscountRule',
+            resourceId: rule.id,
+            details: {
+              ruleId: rule.id,
+              code: rule.code,
+              type: rule.type,
+              percentageOff: rule.percentageOff,
+              flatAmountOffPkr: rule.flatAmountOffPkr,
+              appliedBy: rule.appliedBy,
+            },
+            createdAt: new Date(),
+          },
+        })
+        .catch((err: any) => {
+          console.warn('[DISCOUNT] Audit log recording warning:', err?.message || err);
+        });
     }
 
     return rule;
@@ -238,41 +470,57 @@ export class DiscountAndInvoiceService {
 
   /**
    * Evaluates applicable discount for an order amount and optional promo code.
+   * Enforces date validity (validFrom <= now <= validUntil) and conglomerate group scoping (6.5-DIS-04).
    */
   static async evaluateDiscount(
     tenantId: string,
     grossAmountPkr: number,
-    discountCode?: string
+    discountCode?: string,
+    db?: ScopedPrismaClient | any,
+    userGroupId?: string | null
   ): Promise<{
     grossAmountPkr: number;
     discountAppliedPkr: number;
     netAmountPkr: number;
     matchedRule?: DiscountRule;
   }> {
-    const discounts = await this.getDiscounts(tenantId);
+    validateDbClient(tenantId, db);
+
+    const discounts = await this.getDiscounts(tenantId, db);
     const now = Date.now();
 
     let matchedRule: DiscountRule | undefined;
     if (discountCode) {
       const normalized = discountCode.trim().toUpperCase();
-      matchedRule = discounts.find(
-        (d) =>
-          d.active &&
-          d.code === normalized &&
-          grossAmountPkr >= d.minOrderPkr &&
-          new Date(d.validUntil).getTime() >= now
-      );
+      matchedRule = discounts.find((d) => {
+        if (!d.active || d.code !== normalized) return false;
+        if (grossAmountPkr < d.minOrderPkr) return false;
+
+        const fromTime = d.validFrom ? new Date(d.validFrom).getTime() : 0;
+        const untilTime = new Date(d.validUntil).getTime();
+        // Blueprint 6.5-DIS-05: Date validity enforcement
+        if (now < fromTime || now > untilTime) return false;
+
+        // Blueprint 6.5-DIS-04: Group discount scope validation
+        if (d.type === 'group_code') {
+          const effectiveGroup = userGroupId !== undefined ? userGroupId : (db as any).rlsContext?.groupId;
+          if (!effectiveGroup) return false;
+        }
+
+        return true;
+      });
     }
 
     // Automatic volume discount fallback if no promo code matched and order >= 100,000 PKR
     if (!matchedRule && grossAmountPkr >= SELF_SERVE_THRESHOLD_PKR) {
-      matchedRule = discounts.find(
-        (d) =>
-          d.active &&
-          d.type === 'volume' &&
-          grossAmountPkr >= d.minOrderPkr &&
-          new Date(d.validUntil).getTime() >= now
-      );
+      matchedRule = discounts.find((d) => {
+        if (!d.active || d.type !== 'volume') return false;
+        if (grossAmountPkr < d.minOrderPkr) return false;
+
+        const fromTime = d.validFrom ? new Date(d.validFrom).getTime() : 0;
+        const untilTime = new Date(d.validUntil).getTime();
+        return now >= fromTime && now <= untilTime;
+      });
     }
 
     let discountAppliedPkr = 0;
@@ -295,7 +543,7 @@ export class DiscountAndInvoiceService {
 
   /**
    * Submits a formal Enterprise Invoice Request (for purchases >= PKR 100,000 or custom allocations)
-   * per Blueprint Section 6.3.
+   * per Blueprint Section 6.3 & 6.6-INV-01. Delegated to EnterpriseInvoiceManager.
    */
   static async submitEnterpriseInvoiceRequest(
     tenantId: string,
@@ -305,95 +553,31 @@ export class DiscountAndInvoiceService {
       discountCode?: string;
       requestedBy?: string;
       notes?: string;
-    }
+      userGroupId?: string | null;
+    },
+    db?: ScopedPrismaClient | any
   ): Promise<EnterpriseInvoiceRecord> {
-    const evalResult = await this.evaluateDiscount(
-      tenantId,
-      Number(input.grossAmountPkr),
-      input.discountCode
-    );
-
-    const invoices = await this.getInvoices(tenantId);
-    const inv: EnterpriseInvoiceRecord = {
-      id: `inv_${randomUUID().slice(0, 8)}`,
-      invoiceNumber: `V3C-INV-${new Date().getFullYear()}-${String(invoices.length + 101)}`,
-      tenantId,
-      requestedTokens: Number(input.requestedTokens),
-      grossAmountPkr: evalResult.grossAmountPkr,
-      discountAppliedPkr: evalResult.discountAppliedPkr,
-      netAmountPkr: evalResult.netAmountPkr,
-      discountCode: evalResult.matchedRule?.code || input.discountCode?.toUpperCase(),
-      status: 'invoiced',
-      requestedBy: input.requestedBy || 'Company Admin',
-      notes: input.notes || 'Enterprise large-order invoice request (> PKR 100,000 threshold)',
-      createdAt: new Date().toISOString(),
-    };
-
-    invoices.unshift(inv);
-    await this.saveInvoices(tenantId, invoices);
-
-    await prisma.notification
-      .create({
-        data: {
-          id: randomUUID(),
-          tenantId,
-          type: 'INFO',
-          title: `Enterprise Invoice Generated: ${inv.invoiceNumber}`,
-          message: `Invoice ${inv.invoiceNumber} for ${inv.requestedTokens.toLocaleString()} tokens (Net PKR ${inv.netAmountPkr.toLocaleString()}) awaits bank payment confirmation.`,
-        },
-      })
-      .catch(() => undefined);
-
-    return inv;
+    return EnterpriseInvoiceManager.submitEnterpriseInvoiceRequest(tenantId, input, db);
   }
 
   /**
-   * Sidat Super User manual credit upon invoice payment confirmation (Blueprint Sec 6.3).
+   * Sidat Super User manual credit upon invoice payment confirmation (Blueprint Sec 6.3 & 6.6-INV-02).
+   * Fully atomic, idempotent, and serialized via PostgreSQL Tenant-row SELECT FOR UPDATE lock under signed RLS context.
+   * Uses deterministic audit idempotency key audit_credit_inv_${tenantId}_${invoiceId}.
+   * Delegated to EnterpriseInvoiceManager.
    */
   static async approveAndCreditInvoice(
     tenantId: string,
     invoiceId: string,
-    input: { approvedBy?: string; reason?: string }
-  ) {
-    const invoices = await this.getInvoices(tenantId);
-    const invoice = invoices.find((i) => i.id === invoiceId);
-    if (!invoice) {
-      throw new Error(`Invoice not found: ${invoiceId}`);
-    }
-    if (invoice.status === 'paid_credited') {
-      return { invoice, alreadyCredited: true };
-    }
-
-    invoice.status = 'paid_credited';
-    invoice.approvedBy = input.approvedBy || 'Sidat Super User';
-    invoice.approvalReason =
-      input.reason || 'Bank transfer verified against commercial invoice';
-    invoice.creditedAt = new Date().toISOString();
-    await this.saveInvoices(tenantId, invoices);
-
-    // Credit tokens to tenant's quota balance
-    const quotaCfg = await XPayService.loadTenantQuotaConfig(tenantId);
-    quotaCfg.bonusTokens += invoice.requestedTokens;
-    await XPayService.saveTenantQuotaConfig(tenantId, quotaCfg);
-
-    const updatedQuota = await XPayService.getQuotaStatus(tenantId);
-
-    await prisma.notification
-      .create({
-        data: {
-          id: randomUUID(),
-          tenantId,
-          type: 'SUCCESS',
-          title: `Tokens Credited for Invoice ${invoice.invoiceNumber}`,
-          message: `Sidat Super User credited ${invoice.requestedTokens.toLocaleString()} tokens (${invoice.approvalReason}). New limit: ${updatedQuota.totalLimit.toLocaleString()} tokens.`,
-        },
-      })
-      .catch(() => undefined);
-
-    return {
-      invoice,
-      alreadyCredited: false,
-      updatedQuota,
-    };
+    input: { approvedBy?: string; reason?: string },
+    db?: ScopedPrismaClient | any
+  ): Promise<{
+    invoice: EnterpriseInvoiceRecord;
+    alreadyCredited: boolean;
+    updatedQuota?: any;
+  }> {
+    return EnterpriseInvoiceManager.approveAndCreditInvoice(tenantId, invoiceId, input, db);
   }
 }
+
+export default DiscountAndInvoiceService;

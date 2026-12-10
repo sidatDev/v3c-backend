@@ -1,6 +1,8 @@
+import { createHash } from 'crypto';
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error';
 import { TenantConfigCache } from '../cache/TenantConfigCache';
+import { ByokRouterService } from '../ai/ByokRouterService';
 
 export type VoiceAssignmentMode =
   | 'FIXED'
@@ -25,10 +27,22 @@ export interface VoicePersonaCatalogItem {
   ageRange: 'Young' | 'Mid' | 'Mature';
   characteristics: string;
   supportedLanguages: string[];
-  baseProviderVoice: string;
+  regionalAddOnLanguages?: string[];
+  baseProviderVoice:
+    | 'alloy'
+    | 'ash'
+    | 'ballad'
+    | 'coral'
+    | 'echo'
+    | 'sage'
+    | 'shimmer'
+    | 'verse'
+    | 'marin'
+    | 'cedar'
+    | 'onyx'
+    | 'nova';
   defaultSpeed: number;
   defaultWarmth: number;
-  pitchHz: number;
 }
 
 export interface AgentVoiceAssignmentConfig {
@@ -54,6 +68,13 @@ export interface AgentVoiceAssignmentConfig {
   customBrandName: string;
 }
 
+/**
+ * Languages natively supported by OpenAI `gpt-4o-mini-tts`.
+ * Regional Pakistani languages (Sindhi, Punjabi, Pashto) require a dedicated Regional TTS Add-on provider
+ * and are explicitly rejected with HTTP 422 rather than silently faked.
+ */
+export const OPENAI_TTS_SUPPORTED_LANGUAGES = new Set(['English', 'Urdu', 'Arabic']);
+
 export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
   {
     id: 'shimmer',
@@ -66,7 +87,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'shimmer',
     defaultSpeed: 1.0,
     defaultWarmth: 0.55,
-    pitchHz: 215,
   },
   {
     id: 'onyx',
@@ -79,7 +99,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'onyx',
     defaultSpeed: 0.95,
     defaultWarmth: 0.5,
-    pitchHz: 115,
   },
   {
     id: 'alloy',
@@ -92,7 +111,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'alloy',
     defaultSpeed: 1.0,
     defaultWarmth: 0.75,
-    pitchHz: 225,
   },
   {
     id: 'echo',
@@ -105,7 +123,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'echo',
     defaultSpeed: 1.0,
     defaultWarmth: 0.7,
-    pitchHz: 135,
   },
   {
     id: 'sage',
@@ -118,7 +135,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'sage',
     defaultSpeed: 0.92,
     defaultWarmth: 0.85,
-    pitchHz: 205,
   },
   {
     id: 'ballad',
@@ -131,7 +147,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'ballad',
     defaultSpeed: 0.95,
     defaultWarmth: 0.8,
-    pitchHz: 130,
   },
   {
     id: 'coral',
@@ -144,7 +159,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'coral',
     defaultSpeed: 1.02,
     defaultWarmth: 0.7,
-    pitchHz: 220,
   },
   {
     id: 'cedar',
@@ -157,7 +171,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'cedar',
     defaultSpeed: 1.0,
     defaultWarmth: 0.65,
-    pitchHz: 122,
   },
   {
     id: 'nova',
@@ -170,7 +183,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'nova',
     defaultSpeed: 1.08,
     defaultWarmth: 0.75,
-    pitchHz: 235,
   },
   {
     id: 'verse',
@@ -183,7 +195,6 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     baseProviderVoice: 'verse',
     defaultSpeed: 1.05,
     defaultWarmth: 0.68,
-    pitchHz: 145,
   },
   {
     id: 'marin',
@@ -191,12 +202,12 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     category: 'Regional — Localised',
     gender: 'female',
     ageRange: 'Mid',
-    characteristics: 'Native accent and cadence for regional language deployment (Urdu, Sindhi, Punjabi).',
-    supportedLanguages: ['Urdu', 'Sindhi', 'Punjabi', 'English'],
+    characteristics: 'South Asian Urdu/English cadence; regional Sindhi/Punjabi requires Regional TTS Add-on.',
+    supportedLanguages: ['English', 'Urdu'],
+    regionalAddOnLanguages: ['Sindhi', 'Punjabi'],
     baseProviderVoice: 'marin',
     defaultSpeed: 0.98,
     defaultWarmth: 0.82,
-    pitchHz: 218,
   },
   {
     id: 'ash',
@@ -204,60 +215,72 @@ export const V3C_VOICE_LIBRARY: VoicePersonaCatalogItem[] = [
     category: 'Regional — Localised',
     gender: 'male',
     ageRange: 'Mid',
-    characteristics: 'Expressive regional cadence tailored for Pashto, Punjabi, Urdu & Arabic callers.',
-    supportedLanguages: ['Urdu', 'Pashto', 'Punjabi', 'Arabic', 'English'],
+    characteristics: 'Expressive Urdu/Arabic/English cadence; Pashto/Punjabi requires Regional TTS Add-on.',
+    supportedLanguages: ['English', 'Urdu', 'Arabic'],
+    regionalAddOnLanguages: ['Pashto', 'Punjabi'],
     baseProviderVoice: 'ash',
     defaultSpeed: 0.98,
     defaultWarmth: 0.78,
-    pitchHz: 138,
   },
 ];
 
-function buildSilentOrToneWavDataUri(freqHz: number, durationSec = 1.5, paceMultiplier = 1.0): string {
-  const sampleRate = 8000;
-  const numSamples = Math.floor(sampleRate * durationSec);
-  const buffer = Buffer.alloc(44 + numSamples * 2);
-
-  // RIFF header
-  buffer.write('RIFF', 0);
-  buffer.writeUInt32LE(36 + numSamples * 2, 4);
-  buffer.write('WAVE', 8);
-  buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16); // PCM chunk size
-  buffer.writeUInt16LE(1, 20); // PCM format
-  buffer.writeUInt16LE(1, 22); // Mono
-  buffer.writeUInt32LE(sampleRate, 24);
-  buffer.writeUInt32LE(sampleRate * 2, 28);
-  buffer.writeUInt16LE(2, 32);
-  buffer.writeUInt16LE(16, 34);
-  buffer.write('data', 36);
-  buffer.writeUInt32LE(numSamples * 2, 40);
-
-  // Soft chime envelope so HTML5 <audio> plays cleanly alongside Web Speech synthesis
-  for (let i = 0; i < numSamples; i++) {
-    const t = i / sampleRate;
-    const envelope = Math.exp(-t * 2.2 * paceMultiplier) * 0.15;
-    const wave =
-      Math.sin(2 * Math.PI * freqHz * t) * 0.6 +
-      Math.sin(2 * Math.PI * (freqHz * 1.5) * t) * 0.4;
-    const sample = Math.max(-1, Math.min(1, wave * envelope));
-    buffer.writeInt16LE(Math.floor(sample * 32767), 44 + i * 2);
-  }
-
-  return `data:audio/wav;base64,${buffer.toString('base64')}`;
+interface CachedTtsEntry {
+  cacheKey: string;
+  audioBuffer: Buffer;
+  audioSha256: string;
+  byteLength: number;
+  contentType: 'audio/mpeg';
+  createdAt: number;
 }
+
+const TTS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const TTS_CACHE_MAX_ITEMS = 60;
+const ttsPreviewCache = new Map<string, CachedTtsEntry>();
 
 export class VoicePersonaLibraryService {
   static getLibraryCatalog(): VoicePersonaCatalogItem[] {
     return V3C_VOICE_LIBRARY;
   }
 
+  static clearTtsCache(): void {
+    ttsPreviewCache.clear();
+  }
+
+  static computeTtsCacheKey(params: {
+    tenantId: string;
+    keySource: string;
+    model: string;
+    providerVoice: string;
+    language: string;
+    pace: SpeakingPace;
+    speed: number;
+    brandName: string;
+    fullScript: string;
+  }): string {
+    return createHash('sha256')
+      .update(
+        [
+          params.tenantId,
+          params.keySource,
+          params.model,
+          params.providerVoice,
+          params.language,
+          params.pace,
+          params.speed.toFixed(2),
+          params.brandName.trim(),
+          params.fullScript,
+        ].join('|')
+      )
+      .digest('hex');
+  }
+
   static normalizeConfig(agentVoice: string, rawSettings: any, tenantName = 'IGI Insurance'): AgentVoiceAssignmentConfig {
     const existing = rawSettings?.voiceAssignment || {};
     const fixedVoiceId = existing.fixedVoiceId || agentVoice || 'shimmer';
-    const rotationPoolIds = Array.isArray(existing.rotationPoolIds) && existing.rotationPoolIds.length > 0
-      ? existing.rotationPoolIds
-      : [fixedVoiceId, 'echo', 'coral'];
+    const rotationPoolIds =
+      Array.isArray(existing.rotationPoolIds) && existing.rotationPoolIds.length > 0
+        ? existing.rotationPoolIds
+        : [fixedVoiceId, 'echo', 'coral'];
 
     return {
       mode: existing.mode || 'FIXED',
@@ -305,6 +328,8 @@ export class VoicePersonaLibraryService {
       agentId: agent.id,
       agentName: agent.name,
       catalog: V3C_VOICE_LIBRARY,
+      supportedTtsLanguages: Array.from(OPENAI_TTS_SUPPORTED_LANGUAGES),
+      regionalAddOnLanguages: ['Sindhi', 'Punjabi', 'Pashto'],
       assignment,
     };
   }
@@ -330,9 +355,8 @@ export class VoicePersonaLibraryService {
     );
 
     const validIds = new Set(V3C_VOICE_LIBRARY.map((v) => v.id));
-    const nextFixed = input.fixedVoiceId && validIds.has(input.fixedVoiceId)
-      ? input.fixedVoiceId
-      : current.fixedVoiceId;
+    const nextFixed =
+      input.fixedVoiceId && validIds.has(input.fixedVoiceId) ? input.fixedVoiceId : current.fixedVoiceId;
 
     const nextPool = Array.isArray(input.rotationPoolIds)
       ? input.rotationPoolIds.filter((id) => validIds.has(id))
@@ -462,8 +486,7 @@ export class VoicePersonaLibraryService {
       resolutionReason = `Customer-Segment mapping for '${seg}' tier`;
     }
 
-    const persona =
-      V3C_VOICE_LIBRARY.find((v) => v.id === resolvedVoiceId) || V3C_VOICE_LIBRARY[0];
+    const persona = V3C_VOICE_LIBRARY.find((v) => v.id === resolvedVoiceId) || V3C_VOICE_LIBRARY[0];
 
     return {
       mode: assignment.mode,
@@ -474,19 +497,49 @@ export class VoicePersonaLibraryService {
     };
   }
 
-  static generateSamplePreview(params: {
-    voiceId: string;
-    language?: string;
-    pace?: SpeakingPace;
-    brandName?: string;
-  }) {
-    const persona =
-      V3C_VOICE_LIBRARY.find((v) => v.id === params.voiceId) || V3C_VOICE_LIBRARY[0];
-    const language = params.language || 'English';
-    const pace: SpeakingPace = params.pace || 'normal';
-    const brand = (params.brandName || 'IGI Insurance').trim();
+  /**
+   * Generates a real OpenAI TTS (`gpt-4o-mini-tts`) 15-second standardized sample preview.
+   * - Validates `voiceId` against the 12 catalog personas (no silent fallback to default voice).
+   * - Validates `language` against `OPENAI_TTS_SUPPORTED_LANGUAGES` (rejects unsupported regional languages with 422).
+   * - Resolves tenant BYOK `OPENAI_API_KEY` (AES-256-GCM) with fallback to platform `OPENAI_API_KEY`.
+   * - Injects custom brand name into all 3 script stages (`Greeting`, `Question Handling`, `Closing`).
+   * - Applies real speaking speed (`slow` = 0.80x, `normal` = 1.00x, `fast` = 1.25x) and delivery instructions.
+   */
+  static async generateSamplePreview(
+    tenantId: string,
+    params: {
+      voiceId: string;
+      language?: string;
+      pace?: SpeakingPace;
+      brandName?: string;
+    }
+  ) {
+    const requestedVoiceId = (params.voiceId || '').trim().toLowerCase();
+    const persona = V3C_VOICE_LIBRARY.find((v) => v.id === requestedVoiceId);
+    if (!persona) {
+      throw new AppError(
+        `Unsupported voice persona '${params.voiceId}'. Supported personas: ${V3C_VOICE_LIBRARY.map((v) => v.id).join(', ')}`,
+        400
+      );
+    }
 
-    const paceMultiplier = pace === 'slow' ? 0.85 : pace === 'fast' ? 1.2 : 1.0;
+    const language = (params.language || 'English').trim();
+    if (!OPENAI_TTS_SUPPORTED_LANGUAGES.has(language)) {
+      throw new AppError(
+        `Language '${language}' is not natively supported by OpenAI gpt-4o-mini-tts. Supported languages for live OpenAI TTS preview are: ${Array.from(
+          OPENAI_TTS_SUPPORTED_LANGUAGES
+        ).join(', ')}. Activate a Regional Language TTS Add-on provider to synthesize ${language}.`,
+        422
+      );
+    }
+
+    const pace: SpeakingPace =
+      params.pace === 'slow' || params.pace === 'fast' || params.pace === 'normal'
+        ? params.pace
+        : 'normal';
+    const brand = (params.brandName || 'IGI Insurance').trim() || 'IGI Insurance';
+
+    const paceMultiplier = pace === 'slow' ? 0.80 : pace === 'fast' ? 1.25 : 1.0;
 
     const scriptsByLang: Record<
       string,
@@ -498,24 +551,9 @@ export class VoicePersonaLibraryService {
         closing: `Thank you for choosing ${brand}. Please let me know if I can assist you with anything else today.`,
       },
       Urdu: {
-        greeting: `السلام علیکم اور ${brand} میں خوش آمدید۔ میں آپ کی ورچوئل اسسٹنٹ بول رہی ہوں۔`,
+        greeting: `السلام علیکم اور ${brand} میں خوش آمدید۔ میں آپ کا ورچوئل اسسٹنٹ بول رہا ہوں۔`,
         questionHandling: `میں نے آپ کے ${brand} پالیسی ریکارڈ کی تصدیق کر لی ہے اور آپ کی تجدید مکمل طور پر فعال ہے۔`,
-        closing: `${brand} کا انتخاب کرنے کا شکریہ۔ کیا میں آج آپ کی مزید کوئی مدد کر سکتی ہوں؟`,
-      },
-      Sindhi: {
-        greeting: `اسلام عليڪم، ${brand} ۾ اوهان کي ڀليڪار. مان اوهان جي مدد لاءِ حاضر آهيان.`,
-        questionHandling: `اسان اوهان جي ${brand} پاليسي تفصيل چيڪ ڪئي آهي ۽ اوهان جو رڪارڊ مڪمل طور تي فعال آهي.`,
-        closing: `${brand} سان رابطو ڪرڻ لاءِ مهرباني. ڇا مان اوهان جي ٻي ڪا مدد ڪري سگهان ٿي؟`,
-      },
-      Punjabi: {
-        greeting: `اسلام علیکم جی، ${brand} وچ تہاڈا خیر مقدم اے۔ میں تہاڈی سہولت لئی حاضر آں۔`,
-        questionHandling: `میں تہاڈے ${brand} پالیسی کھاتے دی تصدیق کر لئی اے تے تہاڈی پالیسی بالکل فعال اے۔`,
-        closing: `${brand} نال رابطہ کرن دا شکریہ۔ دسو میں تہاڈی ہور کیہڑی خدمت کر سکدی آں؟`,
-      },
-      Pashto: {
-        greeting: `سلام علیکم، ${brand} ته ښه راغلاست. زه ستاسو د مرستې لپاره دلته یم.`,
-        questionHandling: `ما ستاسو د ${brand} پالیسۍ ریکارډ وکتلو او ستاسو بیمه په بشپړ ډول فعاله ده.`,
-        closing: `له ${brand} سره د اړیکې له امله مننه. ایا زه ستاسو بله کومه مرسته کولی شم؟`,
+        closing: `${brand} کا انتخاب کرنے کا شکریہ۔ کیا میں آج آپ کی مزید کوئی مدد کر سکتا ہوں؟`,
       },
       Arabic: {
         greeting: `السلام عليكم ومرحباً بكم في ${brand}. أنا المساعد الذكي الخاص بكم.`,
@@ -524,26 +562,165 @@ export class VoicePersonaLibraryService {
       },
     };
 
-    const segments = scriptsByLang[language] || scriptsByLang.English;
+    if (language === 'Urdu' && persona.gender === 'female') {
+      scriptsByLang.Urdu = {
+        greeting: `السلام علیکم اور ${brand} میں خوش آمدید۔ میں آپ کی ورچوئل اسسٹنٹ بول رہی ہوں۔`,
+        questionHandling: `میں نے آپ کے ${brand} پالیسی ریکارڈ کی تصدیق کر لی ہے اور آپ کی تجدید مکمل طور پر فعال ہے۔`,
+        closing: `${brand} کا انتخاب کرنے کا شکریہ۔ کیا میں آج آپ کی مزید کوئی مدد کر سکتی ہوں؟`,
+      };
+    }
+
+    const segments = scriptsByLang[language];
     const fullScript = `${segments.greeting} ${segments.questionHandling} ${segments.closing}`;
 
-    return {
-      voiceId: persona.id,
-      personaName: persona.name,
-      category: persona.category,
-      gender: persona.gender,
+    // Resolve OpenAI TTS client via BYOK Vault (AES-256-GCM) with Platform fallback
+    const routed = await ByokRouterService.resolveTtsClient(tenantId);
+
+    const cacheKey = this.computeTtsCacheKey({
+      tenantId,
+      keySource: routed.keySource,
+      model: routed.model,
+      providerVoice: persona.baseProviderVoice,
       language,
       pace,
-      paceMultiplier,
-      durationSeconds: 15,
-      brandNameInjected: brand,
-      segments: [
-        { stage: '00s – 05s: Greeting', text: segments.greeting },
-        { stage: '05s – 11s: Question Handling', text: segments.questionHandling },
-        { stage: '11s – 15s: Closing', text: segments.closing },
-      ],
+      speed: paceMultiplier,
+      brandName: brand,
       fullScript,
-      audioPreviewDataUri: buildSilentOrToneWavDataUri(persona.pitchHz, 1.4, paceMultiplier),
-    };
+    });
+
+    const cached = ttsPreviewCache.get(cacheKey);
+    if (cached && Date.now() - cached.createdAt < TTS_CACHE_TTL_MS) {
+      return {
+        voiceId: persona.id,
+        providerVoice: persona.baseProviderVoice,
+        personaName: persona.name,
+        category: persona.category,
+        gender: persona.gender,
+        language,
+        pace,
+        paceMultiplier,
+        durationSeconds: 15,
+        brandNameInjected: brand,
+        provider: 'openai',
+        model: routed.model,
+        keySource: routed.keySource,
+        cacheHit: true,
+        cacheKey,
+        audioSha256: cached.audioSha256,
+        byteLength: cached.byteLength,
+        contentType: cached.contentType,
+        segments: [
+          { stage: '00s – 05s: Greeting', text: segments.greeting },
+          { stage: '05s – 11s: Question Handling', text: segments.questionHandling },
+          { stage: '11s – 15s: Closing', text: segments.closing },
+        ],
+        fullScript,
+        audioPreviewDataUri: `data:audio/mpeg;base64,${cached.audioBuffer.toString('base64')}`,
+        audioBuffer: cached.audioBuffer,
+      };
+    }
+
+    const paceInstruction =
+      pace === 'slow'
+        ? 'Speak at a noticeably slow, unhurried, deliberate pace with clear pauses between sentences.'
+        : pace === 'fast'
+        ? 'Speak at a brisk, fast, energetic, upbeat pace.'
+        : 'Speak at a natural, balanced conversational pace.';
+
+    const voiceInstructions = `Persona: ${persona.name} (${persona.category}). Tone characteristics: ${persona.characteristics} Language: ${language}. ${paceInstruction} Clearly pronounce the brand name "${brand}".`;
+
+    try {
+      const response = await routed.client.audio.speech.create({
+        model: routed.model,
+        voice: persona.baseProviderVoice,
+        input: fullScript,
+        speed: paceMultiplier,
+        instructions: voiceInstructions,
+        response_format: 'mp3',
+      });
+
+      const arrayBuffer = await response.arrayBuffer();
+      const audioBuffer = Buffer.from(arrayBuffer);
+
+      if (!audioBuffer || audioBuffer.length < 256) {
+        throw new AppError('OpenAI TTS returned an empty or truncated audio payload.', 502);
+      }
+
+      const audioSha256 = createHash('sha256').update(audioBuffer).digest('hex');
+
+      if (ttsPreviewCache.size >= TTS_CACHE_MAX_ITEMS) {
+        const oldestKey = ttsPreviewCache.keys().next().value;
+        if (oldestKey) ttsPreviewCache.delete(oldestKey);
+      }
+
+      ttsPreviewCache.set(cacheKey, {
+        cacheKey,
+        audioBuffer,
+        audioSha256,
+        byteLength: audioBuffer.length,
+        contentType: 'audio/mpeg',
+        createdAt: Date.now(),
+      });
+
+      return {
+        voiceId: persona.id,
+        providerVoice: persona.baseProviderVoice,
+        personaName: persona.name,
+        category: persona.category,
+        gender: persona.gender,
+        language,
+        pace,
+        paceMultiplier,
+        durationSeconds: 15,
+        brandNameInjected: brand,
+        provider: 'openai',
+        model: routed.model,
+        keySource: routed.keySource,
+        cacheHit: false,
+        cacheKey,
+        audioSha256,
+        byteLength: audioBuffer.length,
+        contentType: 'audio/mpeg' as const,
+        segments: [
+          { stage: '00s – 05s: Greeting', text: segments.greeting },
+          { stage: '05s – 11s: Question Handling', text: segments.questionHandling },
+          { stage: '11s – 15s: Closing', text: segments.closing },
+        ],
+        fullScript,
+        audioPreviewDataUri: `data:audio/mpeg;base64,${audioBuffer.toString('base64')}`,
+        audioBuffer,
+      };
+    } catch (err: any) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+
+      const status = err?.status || err?.statusCode || 502;
+      const rawMessage = String(err?.error?.message || err?.message || 'OpenAI TTS request failed');
+      // Redact any accidental sk-... substring from provider error messages
+      const safeMessage = rawMessage.replace(/sk-[a-zA-Z0-9_-]+/g, 'sk-***REDACTED***');
+
+      console.error(
+        `[VoicePersonaLibraryService] OpenAI TTS failure (tenant=${tenantId}, voice=${persona.baseProviderVoice}, keySource=${routed.keySource}, status=${status}): ${safeMessage}`
+      );
+
+      if (status === 401) {
+        throw new AppError(
+          `OpenAI TTS authentication failed (401) using ${routed.keySource}. Please verify your OPENAI_API_KEY in the BYOK Vault or platform environment.`,
+          401
+        );
+      }
+      if (status === 429) {
+        throw new AppError(
+          `OpenAI TTS rate limit or quota exceeded (429) using ${routed.keySource}: ${safeMessage}`,
+          429
+        );
+      }
+      if (status === 400) {
+        throw new AppError(`OpenAI TTS rejected request parameters (400): ${safeMessage}`, 400);
+      }
+
+      throw new AppError(`OpenAI TTS synthesis failed (${status}): ${safeMessage}`, status >= 400 && status < 600 ? status : 502);
+    }
   }
 }

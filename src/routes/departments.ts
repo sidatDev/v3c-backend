@@ -1,5 +1,4 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
-import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { applyTenantScope, effectiveTenantId } from '../utils/tenantScope';
@@ -10,6 +9,11 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
   // @route   GET /api/departments
   // @desc    List departments scoped to user's tenant hierarchy
   fastify.get('/', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
+    if (!db) {
+      throw new AppError('Unauthorized: Database session context missing', 401);
+    }
+
     const user = request.user!;
     const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
 
@@ -28,7 +32,7 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
 
     const scopedWhere = applyTenantScope(baseWhere, user);
 
-    const departments = await prisma.department.findMany({
+    const departments = await db.department.findMany({
       where: scopedWhere,
       include: {
         Tenant: {
@@ -56,6 +60,11 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
   // @route   POST /api/departments
   // @desc    Create a new department (L1/L2 admin privilege required)
   fastify.post('/', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
+    if (!db) {
+      throw new AppError('Unauthorized: Database session context missing', 401);
+    }
+
     const user = request.user!;
     const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
 
@@ -77,7 +86,7 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
     if (requestedTenantId && (roleLevel === 'L0_PLATFORM' || roleLevel === 'L1_GROUP')) {
       if (roleLevel === 'L1_GROUP' && user.groupId) {
         // Validate target tenant belongs to group
-        const tenantInGroup = await prisma.tenant.findFirst({
+        const tenantInGroup = await db.tenant.findFirst({
           where: { id: requestedTenantId, groupId: user.groupId }
         });
         if (!tenantInGroup) {
@@ -91,8 +100,8 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
       throw new AppError('Tenant ID missing for department creation', 400);
     }
 
-    // Check name collision within the tenant
-    const existing = await prisma.department.findFirst({
+    // Check name collision within the tenant under PostgreSQL RLS
+    const existing = await db.department.findFirst({
       where: {
         name: name.trim(),
         tenantId: targetTenantId
@@ -105,7 +114,7 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
 
     const departmentStatus = status === 'INACTIVE' ? Status.INACTIVE : Status.ACTIVE;
 
-    const department = await prisma.department.create({
+    const department = await db.department.create({
       data: {
         name: name.trim(),
         status: departmentStatus,
@@ -131,6 +140,11 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
   // @route   PUT /api/departments/:id
   // @desc    Update department name or status
   fastify.put('/:id', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
+    if (!db) {
+      throw new AppError('Unauthorized: Database session context missing', 401);
+    }
+
     const user = request.user!;
     const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
     const { id } = request.params as any;
@@ -140,8 +154,12 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
       throw new AppError('Access denied: Modifying departments requires Admin privileges', 403);
     }
 
-    const existing = await prisma.department.findFirst({
-      where: applyTenantScope({ id }, user)
+    if (roleLevel === 'L3_DEPARTMENT' && user.departmentId !== id) {
+      throw new AppError('Access denied: Department Manager cannot modify another department', 403);
+    }
+
+    const existing = await db.department.findFirst({
+      where: applyTenantScope({ id }, user, 'Department')
     });
 
     if (!existing) {
@@ -152,8 +170,8 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
 
     let updateData: any = {};
     if (name && typeof name === 'string' && name.trim().length > 0) {
-      // Check collision
-      const collision = await prisma.department.findFirst({
+      // Check collision under PostgreSQL RLS
+      const collision = await db.department.findFirst({
         where: {
           name: name.trim(),
           tenantId: existing.tenantId,
@@ -170,7 +188,7 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
       updateData.status = status === 'INACTIVE' ? Status.INACTIVE : Status.ACTIVE;
     }
 
-    const updated = await prisma.department.update({
+    const updated = await db.department.update({
       where: { id },
       data: updateData,
       include: {
@@ -192,6 +210,11 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
   // @route   DELETE /api/departments/:id
   // @desc    Delete a department
   fastify.delete('/:id', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
+    if (!db) {
+      throw new AppError('Unauthorized: Database session context missing', 401);
+    }
+
     const user = request.user!;
     const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
     const { id } = request.params as any;
@@ -201,8 +224,8 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
       throw new AppError('Access denied: Deleting departments requires Company or Group Admin privileges', 403);
     }
 
-    const existing = await prisma.department.findFirst({
-      where: applyTenantScope({ id }, user),
+    const existing = await db.department.findFirst({
+      where: applyTenantScope({ id }, user, 'Department'),
       include: {
         _count: {
           select: { users: true }
@@ -218,7 +241,7 @@ export default async function departmentsRoutes(fastify: FastifyInstance, option
       throw new AppError('Cannot delete department with assigned team members. Please reassign members first.', 400);
     }
 
-    await prisma.department.delete({
+    await db.department.delete({
       where: { id }
     });
 

@@ -1,0 +1,13 @@
+Sidat PMS 2FA Backup Codes
+Generated at: 10/07/2026 12:20 AM
+
+Code 1: a776755d
+Code 2: 837e174e
+Code 3: b78409d9
+Code 4: 59098b90
+Code 5: a72fe835
+Code 6: 86f1c785
+Code 7: 9ddd8c50
+Code 8: db8f9ba5
+
+Store these single-use codes safely. If you lose access to your authenticator, you can use these to sign in.

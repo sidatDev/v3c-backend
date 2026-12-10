@@ -1,7 +1,8 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
 import WebSocket from 'ws';
 import { randomUUID } from 'crypto';
-import prisma from '../lib/prisma';
+import prisma, { prismaApp } from '../lib/prisma';
+import { createScopedPrismaClient } from '../lib/prismaScoped';
 import { AppError } from '../middleware/error';
 import { openai, generateEmbedding } from '../utils/openai';
 import { ChatService } from '../services/ai/ChatService';
@@ -484,10 +485,15 @@ ${snippets}`;
     });
 
     // Asynchronously trigger lead qualification in background after conversation turn
-    if (sessionId) {
+    if (sessionId && resolvedTenantId) {
+      const scopedDb = createScopedPrismaClient({
+        tenantId: resolvedTenantId,
+        roleLevel: 'PUBLIC_WIDGET'
+      }, prismaApp);
       LeadQualificationService.evaluateSession(
+        scopedDb,
         Number(sessionId),
-        undefined,
+        resolvedTenantId,
         interestedClientId ? Number(interestedClientId) : undefined
       ).catch(err => {
         console.warn('[PublicChat] Background lead evaluation notice:', err?.message || err);
@@ -533,7 +539,7 @@ ${snippets}`;
 
       if (sessionId) {
         const dbSession = await prisma.visitorSession.findFirst({
-          where: { id: Number(sessionId) }
+          where: { id: Number(sessionId), tenantId }
         });
         if (dbSession) {
           visitorSessionId = dbSession.id;
@@ -588,8 +594,12 @@ ${snippets}`;
       console.log(`[PublicLead] Successfully saved InterestedClient #${interestedClient.id} (Lead #${lead.id}) for session #${visitorSessionId} in tenant ${tenantId}`);
 
       // If an initial inquiry message was provided, trigger evaluation in background
-      if (visitorSessionId && clientMessage) {
-        LeadQualificationService.evaluateSession(visitorSessionId, tenantId, interestedClient.id).catch(evalErr => {
+      if (visitorSessionId && clientMessage && tenantId) {
+        const scopedDb = createScopedPrismaClient({
+          tenantId,
+          roleLevel: 'PUBLIC_WIDGET'
+        }, prismaApp);
+        LeadQualificationService.evaluateSession(scopedDb, visitorSessionId, tenantId, interestedClient.id).catch(evalErr => {
           console.warn('[PublicLead] Initial lead evaluation notice:', evalErr?.message || evalErr);
         });
       }
@@ -693,9 +703,15 @@ Return ONLY a valid JSON array of strings, for example:
       });
 
       // Trigger asynchronous Two-Tier AI lead qualification
-      LeadQualificationService.evaluateSession(session.id, session.tenantId || undefined).catch(err => {
-        console.error('[SessionEnd] Lead qualification trigger failed:', err?.message || err);
-      });
+      if (session.tenantId) {
+        const scopedDb = createScopedPrismaClient({
+          tenantId: session.tenantId,
+          roleLevel: 'PUBLIC_WIDGET'
+        }, prismaApp);
+        LeadQualificationService.evaluateSession(scopedDb, session.id, session.tenantId).catch(err => {
+          console.error('[SessionEnd] Lead qualification trigger failed:', err?.message || err);
+        });
+      }
     }
 
     return {

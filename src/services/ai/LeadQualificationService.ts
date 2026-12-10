@@ -1,4 +1,4 @@
-import prisma from '../../lib/prisma';
+import { ScopedPrismaClient } from '../../lib/prismaScoped';
 import { openai } from '../../utils/openai';
 
 export interface QualificationResult {
@@ -13,29 +13,55 @@ export interface QualificationResult {
 
 export class LeadQualificationService {
   /**
-   * Evaluates a completed visitor session transcript to score and qualify leads
+   * Evaluates a completed visitor session transcript to score and qualify leads.
+   * STRICT SECURITY INVARIANT: Requires a validated ScopedPrismaClient bound to the verified tenantId.
    */
-  static async evaluateSession(visitorSessionId: number, tenantId?: string, interestedClientId?: number): Promise<QualificationResult> {
+  static async evaluateSession(
+    dbClient: ScopedPrismaClient,
+    visitorSessionId: number,
+    tenantId: string,
+    interestedClientId?: number
+  ): Promise<QualificationResult> {
     try {
+      if (!dbClient || typeof (dbClient as any).$transaction !== 'function') {
+        console.warn('[LeadQualification] Aborted evaluation: missing or invalid ScopedPrismaClient');
+        return { evaluated: false, reason: 'unauthorized_missing_db_client' };
+      }
+
+      if (!tenantId || typeof tenantId !== 'string' || !tenantId.trim()) {
+        console.warn('[LeadQualification] Aborted evaluation: missing validated tenantId');
+        return { evaluated: false, reason: 'missing_tenant_id' };
+      }
+
       if (!visitorSessionId) {
         console.warn('[LeadQualification] Aborted evaluation: missing visitorSessionId');
         return { evaluated: false, reason: 'missing_session_id' };
       }
 
-      console.log(`[LeadQualification] Starting evaluation trigger for session #${visitorSessionId} (tenantId: ${tenantId || 'auto'}, interestedClientId: ${interestedClientId || 'auto'})...`);
+      console.log(`[LeadQualification] Starting evaluation trigger for session #${visitorSessionId} (tenantId: ${tenantId}, interestedClientId: ${interestedClientId || 'auto'})...`);
 
       // 1. Brief delay to allow any in-flight message DB inserts to complete
       await new Promise(resolve => setTimeout(resolve, 800));
 
-      // 2. Locate InterestedClient for this session
+      // 2. Verify visitorSession exists and belongs to this tenant under PostgreSQL RLS
+      const sessionRecord = await dbClient.visitorSession.findFirst({
+        where: { id: visitorSessionId },
+        select: { id: true, tenantId: true }
+      });
+      if (!sessionRecord) {
+        console.warn(`[LeadQualification] Session #${visitorSessionId} not found or access denied for tenant ${tenantId}`);
+        return { evaluated: false, reason: 'session_not_found_for_tenant' };
+      }
+
+      // 3. Locate InterestedClient for this session
       let interestedClient: any = null;
       if (interestedClientId) {
-        interestedClient = await prisma.interestedClient.findUnique({
+        interestedClient = await dbClient.interestedClient.findUnique({
           where: { id: interestedClientId },
           include: { Tenant: true }
         });
         if (interestedClient && !interestedClient.visitorSessionId) {
-          await prisma.interestedClient.update({
+          await dbClient.interestedClient.update({
             where: { id: interestedClient.id },
             data: { visitorSessionId }
           });
@@ -44,7 +70,7 @@ export class LeadQualificationService {
       }
 
       if (!interestedClient) {
-        interestedClient = await prisma.interestedClient.findFirst({
+        interestedClient = await dbClient.interestedClient.findFirst({
           where: { visitorSessionId },
           orderBy: { createdAt: 'desc' },
           include: { Tenant: true }
@@ -53,7 +79,7 @@ export class LeadQualificationService {
 
       // Fallback: If not linked to visitorSessionId, check recent unlinked submission in same tenant
       if (!interestedClient && tenantId) {
-        interestedClient = await prisma.interestedClient.findFirst({
+        interestedClient = await dbClient.interestedClient.findFirst({
           where: {
             tenantId,
             createdAt: { gte: new Date(Date.now() - 30 * 60 * 1000) }
@@ -63,7 +89,7 @@ export class LeadQualificationService {
         });
 
         if (interestedClient) {
-          await prisma.interestedClient.update({
+          await dbClient.interestedClient.update({
             where: { id: interestedClient.id },
             data: { visitorSessionId }
           });
@@ -76,11 +102,11 @@ export class LeadQualificationService {
         return { evaluated: false, reason: 'no_interested_client_found' };
       }
 
-      const activeTenantId = tenantId || interestedClient.tenantId;
+      const activeTenantId = tenantId;
       const tenantName = interestedClient.Tenant?.name || 'V3C';
 
       // 3. Fetch conversation transcript
-      const messages = await prisma.conversation.findMany({
+      const messages = await dbClient.conversation.findMany({
         where: {
           OR: [
             { visitorSessionId },
@@ -91,7 +117,7 @@ export class LeadQualificationService {
       });
 
       // Tie any untied messages to interestedClientId
-      await prisma.conversation.updateMany({
+      await dbClient.conversation.updateMany({
         where: { visitorSessionId, interestedClientId: null },
         data: { interestedClientId: interestedClient.id }
       });
@@ -102,7 +128,7 @@ export class LeadQualificationService {
       }
 
       const transcript = messages.length > 0
-        ? messages.map(m => `${m.sender.toUpperCase()}: ${m.message}`).join('\n')
+        ? messages.map((m: any) => `${m.sender.toUpperCase()}: ${m.message}`).join('\n')
         : '(No conversational dialogue exchanged)';
 
       console.log(`[LeadQualification] Analyzing client #${interestedClient.id} (${interestedClient.name}) with ${messages.length} message(s)...`);
@@ -153,7 +179,7 @@ ${transcript}`
 
       // 5. If confidence_score >= 50, persist to PotentialClient
       if (isQualified && activeTenantId) {
-        const potential = await prisma.potentialClient.upsert({
+        const potential = await dbClient.potentialClient.upsert({
           where: { interestedClientId: interestedClient.id },
           create: {
             interestedClientId: interestedClient.id,

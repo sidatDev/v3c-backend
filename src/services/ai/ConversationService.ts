@@ -1,4 +1,4 @@
-import prisma from '../../lib/prisma';
+import { ScopedPrismaClient } from '../../lib/prismaScoped';
 import { openai } from '../../utils/openai';
 import { StructuredLogger } from '../logger/StructuredLogger';
 import { RealtimeHub } from '../realtime/RealtimeHub';
@@ -9,21 +9,41 @@ export interface MessageRecord {
   createdAt?: Date;
 }
 
+export interface SaveMessageParams {
+  tenantId?: string;
+  agentId: string;
+  sessionId?: number | null;
+  visitorId?: number | null;
+  leadId?: number | null;
+  interestedClientId?: number | null;
+  sender: 'visitor' | 'ai' | 'human_agent';
+  message: string;
+}
+
 // In-memory cache for session rolling summaries to avoid re-summarizing on every turn
 const sessionSummaryCache = new Map<number, { summary: string; messageCount: number }>();
 
 export class ConversationService {
   /**
-   * Load recent messages and summary for a session
+   * Load recent messages and summary for a session under verified RLS context
    */
-  static async getSessionContext(sessionId: number, tenantId: string, limit: number = 8): Promise<{
+  static async getSessionContext(
+    dbClient: ScopedPrismaClient,
+    sessionId: number,
+    tenantId?: string,
+    limit: number = 8
+  ): Promise<{
     recentMessages: MessageRecord[];
     summary: string | undefined;
     dbSession: any;
     leadId: number | null;
     interestedClientId: number | null;
   }> {
-    const dbSession = await prisma.visitorSession.findFirst({
+    if (!dbClient || typeof (dbClient as any).$transaction !== 'function') {
+      throw new Error('Unauthorized: Validated database context (ScopedPrismaClient) is required');
+    }
+
+    const dbSession = await dbClient.visitorSession.findFirst({
       where: { id: sessionId }
     });
 
@@ -32,16 +52,16 @@ export class ConversationService {
     }
 
     // Find or create lead for tracking
-    let lead = await prisma.lead.findFirst({
+    let lead = await dbClient.lead.findFirst({
       where: { visitorSessionId: dbSession.id }
     });
 
     if (!lead && dbSession.aiAgentId) {
       try {
-        lead = await prisma.lead.create({
+        lead = await dbClient.lead.create({
           data: {
             name: 'Visitor Lead',
-            tenantId: dbSession.tenantId || tenantId,
+            tenantId: dbSession.tenantId || tenantId || '',
             aiAgentId: dbSession.aiAgentId,
             visitorId: dbSession.visitorId,
             visitorSessionId: dbSession.id,
@@ -55,13 +75,13 @@ export class ConversationService {
     }
 
     // Locate linked InterestedClient if one exists for this session
-    const interestedClient = await prisma.interestedClient.findFirst({
+    const interestedClient = await dbClient.interestedClient.findFirst({
       where: { visitorSessionId: dbSession.id },
       orderBy: { createdAt: 'desc' },
       select: { id: true }
     });
 
-    const conversations = await prisma.conversation.findMany({
+    const conversations = await dbClient.conversation.findMany({
       where: { visitorSessionId: dbSession.id },
       orderBy: { createdAt: 'desc' },
       take: limit + 6 // fetch extra to detect if summarization needed
@@ -75,7 +95,7 @@ export class ConversationService {
 
     if (conversations.length > limit) {
       const olderMessages = conversations.slice(0, conversations.length - limit);
-      recentMessages = conversations.slice(conversations.length - limit).map(c => ({
+      recentMessages = conversations.slice(conversations.length - limit).map((c: any) => ({
         sender: c.sender as any,
         message: c.message,
         createdAt: c.createdAt
@@ -92,7 +112,7 @@ export class ConversationService {
         }
       }
     } else {
-      recentMessages = conversations.map(c => ({
+      recentMessages = conversations.map((c: any) => ({
         sender: c.sender as any,
         message: c.message,
         createdAt: c.createdAt
@@ -109,25 +129,34 @@ export class ConversationService {
   }
 
   /**
-   * Save a message (visitor, AI, or human_agent) to DB
+   * Save a message (visitor, AI, or human_agent) to DB under verified RLS context
    */
-  static async saveMessage(params: {
-    tenantId: string;
-    agentId: string;
-    sessionId?: number | null;
-    visitorId?: number | null;
-    leadId?: number | null;
-    interestedClientId?: number | null;
-    sender: 'visitor' | 'ai' | 'human_agent';
-    message: string;
-  }): Promise<void> {
+  static async saveMessage(
+    dbClient: ScopedPrismaClient,
+    params: SaveMessageParams
+  ): Promise<void> {
+    if (!dbClient || typeof (dbClient as any).$transaction !== 'function') {
+      throw new Error('Unauthorized: Validated database context (ScopedPrismaClient) is required');
+    }
+
     const { tenantId, agentId, sessionId, visitorId, sender, message } = params;
 
     if (!sessionId) return;
 
+    const dbSession = await dbClient.visitorSession.findFirst({
+      where: { id: sessionId },
+      select: { id: true, tenantId: true }
+    });
+
+    if (!dbSession) {
+      throw new Error(`Unauthorized or session not found for session ID ${sessionId}`);
+    }
+
+    const resolvedTenantId = dbSession.tenantId || tenantId || '';
+
     let activeLeadId = params.leadId || null;
     if (!activeLeadId) {
-      const existingLead = await prisma.lead.findFirst({
+      const existingLead = await dbClient.lead.findFirst({
         where: { visitorSessionId: sessionId },
         select: { id: true }
       });
@@ -135,10 +164,10 @@ export class ConversationService {
         activeLeadId = existingLead.id;
       } else {
         try {
-          const autoLead = await prisma.lead.create({
+          const autoLead = await dbClient.lead.create({
             data: {
               name: 'Visitor Lead',
-              tenantId,
+              tenantId: resolvedTenantId,
               aiAgentId: agentId,
               visitorId: visitorId || null,
               visitorSessionId: sessionId,
@@ -155,7 +184,7 @@ export class ConversationService {
 
     let targetClientId = params.interestedClientId || null;
     if (!targetClientId) {
-      const client = await prisma.interestedClient.findFirst({
+      const client = await dbClient.interestedClient.findFirst({
         where: { visitorSessionId: sessionId },
         orderBy: { createdAt: 'desc' },
         select: { id: true }
@@ -166,9 +195,9 @@ export class ConversationService {
     }
 
     try {
-      const savedMsg = await prisma.conversation.create({
+      const savedMsg = await dbClient.conversation.create({
         data: {
-          tenantId,
+          tenantId: resolvedTenantId,
           aiAgentId: agentId,
           visitorId: visitorId || null,
           visitorSessionId: sessionId,
@@ -178,20 +207,20 @@ export class ConversationService {
           interestedClientId: targetClientId
         }
       });
-      RealtimeHub.broadcast(tenantId, 'new_message', {
+      RealtimeHub.broadcast(resolvedTenantId, 'new_message', {
         id: savedMsg.id,
         sessionId,
         sender,
         message: savedMsg.message,
         createdAt: savedMsg.createdAt
       });
-      console.log(`[ConversationService] Saved ${sender} message for session #${sessionId}, interestedClientId: ${targetClientId || 'none'}`);
     } catch (err: any) {
       StructuredLogger.error('[ConversationService] Failed to save conversation message', {
-        tenantId,
+        tenantId: resolvedTenantId,
         sessionId,
         error: err?.message || err
       });
+      throw err;
     }
   }
 

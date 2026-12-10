@@ -1,30 +1,58 @@
 import { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
-import prisma from '../lib/prisma';
+import { prismaAuth } from '../lib/prisma';
+import { createScopedPrismaClient } from '../lib/prismaScoped';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
 import { XPayService, XPayPaymentMethod } from '../services/billing/XPayService';
 import { DiscountAndInvoiceService } from '../services/billing/DiscountAndInvoiceService';
 
-async function resolveBillingTenantId(request: FastifyRequest): Promise<string> {
-  const headerTenant = request.headers['x-tenant-id'];
-  const explicitTenantId = Array.isArray(headerTenant) ? headerTenant[0] : headerTenant;
-
-  if (!request.user && (request.headers.authorization || request.cookies?.token)) {
-    try {
-      await protect(request, {} as any);
-    } catch (_) {
-      // Allow fallback to x-tenant-id if provided
-    }
+/**
+ * Resolves and validates target tenantId strictly from database-verified authenticated session.
+ * Eliminates unauthenticated query parameters, headers, or swallowed JWT error fallbacks.
+ */
+function getAuthenticatedBillingTenantId(request: FastifyRequest): string {
+  const user = request.user;
+  if (!user) {
+    throw new AppError('Authentication required.', 401);
   }
-
-  const tenantId =
-    explicitTenantId?.trim() ||
-    request.user?.activeTenantId ||
-    request.user?.tenantId ||
-    '8a123d29-99da-4db4-9141-8f6bb9b7233a';
-
+  const tenantId = user.activeTenantId || user.tenantId;
+  if (!tenantId) {
+    throw new AppError('Tenant context missing from authenticated session.', 400);
+  }
   return tenantId;
+}
+
+/**
+ * Verifies that the caller has billing management privilege (L0 Platform, L1 Group, or L2 Company Admin).
+ * Restricts L3 Department Managers and L4 Human Agents with 403 Forbidden.
+ */
+function verifyBillingAdminRole(request: FastifyRequest): void {
+  const user = request.user;
+  if (!user) {
+    throw new AppError('Authentication required.', 401);
+  }
+  const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+  const allowedRoles = ['L0_PLATFORM', 'L1_GROUP', 'L2_COMPANY'];
+  if (!allowedRoles.includes(roleLevel)) {
+    throw new AppError('Access denied: You do not have permission to access or manage billing configurations.', 403);
+  }
+}
+
+/**
+ * Verifies platform/group administrative authority (L0 Platform Admin or L1 Group Admin).
+ * Blueprint 6.3 & 6.5: Platform discounts and manual invoice token credits are strictly restricted to Super Users.
+ */
+function verifyPlatformAdminRole(request: FastifyRequest): void {
+  const user = request.user;
+  if (!user) {
+    throw new AppError('Authentication required.', 401);
+  }
+  const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+  const allowedRoles = ['L0_PLATFORM', 'L1_GROUP'];
+  if (!allowedRoles.includes(roleLevel)) {
+    throw new AppError('Access denied: Only Platform Administrators or Group Admins can create platform discount rules or approve enterprise invoices.', 403);
+  }
 }
 
 export default async function billingRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
@@ -32,7 +60,9 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
   // @route   GET /api/billing/summary
   // @desc    Get subscription status, conversation limits, and accurate cost breakdown
   fastify.get('/summary', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
     const user = request.user!;
+    const db = request.prisma;
     const isL0 = user.roleLevel === 'L0_PLATFORM' || user.role === 'super_admin';
     const isL1 = user.roleLevel === 'L1_GROUP';
 
@@ -71,39 +101,39 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
 
     const [tenant, tenantsList, sessionStats, voiceLogStats, chatLogStats, voiceSessionStats] = await Promise.all([
       effectiveTenantId
-        ? prisma.tenant.findFirst({
+        ? db.tenant.findFirst({
             where: applyTenantScope({ id: effectiveTenantId }, user, 'Tenant')
           })
         : null,
       (isL0 || isL1)
-        ? prisma.tenant.findMany({
+        ? db.tenant.findMany({
             where: applyTenantScope({}, user, 'Tenant'),
             select: { id: true, name: true, slug: true }
           })
         : Promise.resolve([]),
-      prisma.visitorSession.aggregate({
+      db.visitorSession.aggregate({
         where: sessionWhere,
         _count: { id: true }
       }),
-      prisma.aiLog.aggregate({
+      db.aiLog.aggregate({
         where: { ...logWhere, mode: 'voice' },
         _count: { id: true },
         _sum: { promptTokens: true, completionTokens: true, estimatedCost: true }
       }),
-      prisma.aiLog.aggregate({
+      db.aiLog.aggregate({
         where: { ...logWhere, mode: 'chat' },
         _count: { id: true },
         _sum: { promptTokens: true, completionTokens: true, estimatedCost: true }
       }),
-      prisma.visitorSession.aggregate({
+      db.visitorSession.aggregate({
         where: { ...sessionWhere, channel: 'voice' },
         _count: { id: true },
         _sum: { totalInputTokens: true, totalOutputTokens: true, estimatedCost: true }
       })
     ]);
 
-    const tenantLimit = tenant ? await prisma.tenantLimit.findUnique({ where: { tenantId: tenant.id } }) : null;
-    const subscription = tenant ? await prisma.subscription.findFirst({ where: { tenantId: tenant.id }, orderBy: { createdAt: 'desc' } }) : null;
+    const tenantLimit = tenant ? await db.tenantLimit.findUnique({ where: { tenantId: tenant.id } }) : null;
+    const subscription = tenant ? await db.subscription.findFirst({ where: { tenantId: tenant.id }, orderBy: { createdAt: 'desc' } }) : null;
 
     const sessionCount = sessionStats._count.id || 0;
     const maxConversations = tenantLimit?.maxConversations || 1000;
@@ -158,9 +188,10 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
 
   // @route   GET /api/billing/quota
   // @desc    Get Phase 5 token quota status, 80%/95%/100% alert state, bundles & XPay transactions
-  fastify.get('/quota', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
-    const data = await XPayService.getQuotaStatus(tenantId);
+  fastify.get('/quota', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
+    const data = await XPayService.getQuotaStatus(tenantId, request.prisma);
     return {
       status: 'success',
       data
@@ -169,14 +200,15 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
 
   // @route   PUT /api/billing/quota
   // @desc    Update tenant monthly token limit and hard-stop enforcement setting
-  fastify.put('/quota', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  fastify.put('/quota', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
     const body = (request.body || {}) as {
       baseTokenLimit?: number;
       hardStopEnabled?: boolean;
     };
 
-    const data = await XPayService.updateQuotaSettings(tenantId, body);
+    const data = await XPayService.updateQuotaSettings(tenantId, body, request.prisma);
     return {
       status: 'success',
       data
@@ -185,8 +217,9 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
 
   // @route   POST /api/billing/xpay/create-intent
   // @desc    Create an XPay Sandbox Payment Intent (Card, JazzCash, EasyPaisa) with HMAC-SHA256 signature
-  fastify.post('/xpay/create-intent', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  fastify.post('/xpay/create-intent', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
     const body = (request.body || {}) as {
       bundleId?: string;
       paymentMethod?: XPayPaymentMethod;
@@ -201,7 +234,8 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
       tenantId,
       bundleId: body.bundleId,
       paymentMethod: body.paymentMethod || 'card',
-      customer: body.customer
+      customer: body.customer,
+      db: request.prisma
     });
 
     return {
@@ -212,8 +246,12 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
 
   // @route   POST /api/billing/xpay/confirm-sandbox
   // @desc    Confirm an XPay Sandbox payment (Card / JazzCash / EasyPaisa) and credit bundle tokens
-  fastify.post('/xpay/confirm-sandbox', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  fastify.post('/xpay/confirm-sandbox', { preHandler: protect }, async (request, reply) => {
+    if (process.env.NODE_ENV === 'production') {
+      throw new AppError('Sandbox payment confirmation is disabled in production environment.', 403);
+    }
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
     const body = (request.body || {}) as {
       paymentIntentId?: string;
       maskedAccount?: string;
@@ -226,7 +264,8 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
     const result = await XPayService.confirmSandboxPayment({
       tenantId,
       paymentIntentId: body.paymentIntentId,
-      maskedAccount: body.maskedAccount
+      maskedAccount: body.maskedAccount,
+      db: request.prisma
     });
 
     return {
@@ -236,67 +275,72 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
   });
 
   // @route   POST /api/billing/xpay/webhook
-  // @desc    Verify XPay HMAC-SHA256 webhook signature and credit token bundle
-  fastify.post('/xpay/webhook', async (request, reply) => {
-    const signatureHeader =
-      (request.headers['x-signature'] as string) ||
-      (request.headers['x-xpay-signature'] as string) ||
-      '';
-    const payload = (request.body || {}) as Record<string, any>;
-    const rawBody = JSON.stringify(payload);
-
-    if (!XPayService.verifyWebhookSignature(rawBody, signatureHeader)) {
-      throw new AppError('Invalid XPay webhook HMAC-SHA256 signature', 401);
-    }
-
-    const tenantId = payload.metadata?.tenantId || (await resolveBillingTenantId(request));
-    const paymentIntentId = payload.paymentIntentId || payload.id;
-
-    if (paymentIntentId && payload.status === 'succeeded') {
-      const result = await XPayService.confirmSandboxPayment({
-        tenantId,
-        paymentIntentId,
-        maskedAccount: payload.maskedAccount || 'XPay Webhook'
+  // @desc    Wave 4 Batch 4D: Explicitly disabled live payment gateway webhook route (rejection before body parsing)
+  fastify.post(
+    '/xpay/webhook',
+    {
+      onRequest: async (request, reply) => {
+        reply.status(503).send({
+          status: 'error',
+          code: 'XPAY_WEBHOOK_DISABLED',
+          message:
+            'XPay live webhook processing is disabled: Provider webhook signing and reconciliation contract is unverified (Wave 4 Batch 4D Security Lock)'
+        });
+        return reply;
+      }
+    },
+    async (request, reply) => {
+      // Unreachable due to onRequest hook early termination
+      reply.status(503).send({
+        status: 'error',
+        code: 'XPAY_WEBHOOK_DISABLED',
+        message: 'XPay live webhook processing is disabled'
       });
-      return {
-        status: 'success',
-        received: true,
-        data: result
-      };
     }
-
-    return {
-      status: 'success',
-      received: true
-    };
-  });
+  );
 
   // @route   GET /api/billing/discounts-and-invoices
   // @desc    Blueprint Sec 6.3 & 6.5: Get active discounts, self-serve threshold & enterprise invoices
-  fastify.get('/discounts-and-invoices', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
-    const data = await DiscountAndInvoiceService.getOverview(tenantId);
+  fastify.get('/discounts-and-invoices', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
+    const data = await DiscountAndInvoiceService.getOverview(tenantId, request.prisma);
     return { status: 'success', data };
   });
 
   // @route   POST /api/billing/discounts
-  // @desc    Blueprint Sec 6.5: Create a discount rule (percentage, volume, loyalty, group_code, trial_credit)
-  fastify.post('/discounts', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  // @desc    Blueprint Sec 6.5: Create a discount rule (strictly L0 Platform Admin or L1 Group Admin)
+  fastify.post('/discounts', { preHandler: protect }, async (request, reply) => {
+    verifyPlatformAdminRole(request);
     const body = (request.body || {}) as any;
 
     if (!body.code || !body.type) {
       throw new AppError('Discount code and type are required', 400);
     }
 
-    const rule = await DiscountAndInvoiceService.createDiscountRule(tenantId, body);
+    const isL0 = request.user?.roleLevel === 'L0_PLATFORM' || request.user?.role === 'super_admin';
+    const tenantId = (isL0 && body.tenantId) ? body.tenantId : getAuthenticatedBillingTenantId(request);
+    const targetPrisma = (isL0 && body.tenantId && body.tenantId !== request.user?.tenantId)
+      ? createScopedPrismaClient({ tenantId, roleLevel: 'L0_PLATFORM' })
+      : request.prisma;
+
+    const rule = await DiscountAndInvoiceService.createDiscountRule(
+      tenantId,
+      {
+        ...body,
+        appliedBy: request.user?.name || request.user?.email || 'Platform Admin',
+        userGroupId: request.user?.groupId || null,
+      },
+      targetPrisma
+    );
     return { status: 'success', data: rule };
   });
 
   // @route   POST /api/billing/invoices/request
   // @desc    Blueprint Sec 6.3: Submit a formal Enterprise Invoice Request (> PKR 100,000 threshold)
-  fastify.post('/invoices/request', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  fastify.post('/invoices/request', { preHandler: protect }, async (request, reply) => {
+    verifyBillingAdminRole(request);
+    const tenantId = getAuthenticatedBillingTenantId(request);
     const body = (request.body || {}) as {
       requestedTokens?: number;
       grossAmountPkr?: number;
@@ -308,27 +352,43 @@ export default async function billingRoutes(fastify: FastifyInstance, options: F
       throw new AppError('requestedTokens and grossAmountPkr are required', 400);
     }
 
-    const invoice = await DiscountAndInvoiceService.submitEnterpriseInvoiceRequest(tenantId, {
-      requestedTokens: Number(body.requestedTokens),
-      grossAmountPkr: Number(body.grossAmountPkr),
-      discountCode: body.discountCode,
-      notes: body.notes,
-    });
+    const invoice = await DiscountAndInvoiceService.submitEnterpriseInvoiceRequest(
+      tenantId,
+      {
+        requestedTokens: Number(body.requestedTokens),
+        grossAmountPkr: Number(body.grossAmountPkr),
+        discountCode: body.discountCode,
+        notes: body.notes,
+        requestedBy: request.user?.name || request.user?.email || 'Company Admin',
+        userGroupId: request.user?.groupId || null,
+      },
+      request.prisma
+    );
 
     return { status: 'success', data: invoice };
   });
 
   // @route   POST /api/billing/invoices/:invoiceId/approve-credit
-  // @desc    Blueprint Sec 6.3: Sidat Super User manual token credit upon invoice payment confirmation
-  fastify.post('/invoices/:invoiceId/approve-credit', async (request, reply) => {
-    const tenantId = await resolveBillingTenantId(request);
+  // @desc    Blueprint Sec 6.3: Sidat Super User manual token credit upon invoice payment confirmation (strictly L0 Platform Admin or L1 Group Admin)
+  fastify.post('/invoices/:invoiceId/approve-credit', { preHandler: protect }, async (request, reply) => {
+    verifyPlatformAdminRole(request);
     const { invoiceId } = request.params as { invoiceId: string };
-    const body = (request.body || {}) as { approvedBy?: string; reason?: string };
+    const body = (request.body || {}) as { approvedBy?: string; reason?: string; tenantId?: string };
+
+    const isL0 = request.user?.roleLevel === 'L0_PLATFORM' || request.user?.role === 'super_admin';
+    const targetTenantId = (isL0 && body.tenantId) ? body.tenantId : getAuthenticatedBillingTenantId(request);
+    const targetPrisma = (isL0 && body.tenantId && body.tenantId !== request.user?.tenantId)
+      ? createScopedPrismaClient({ tenantId: targetTenantId, roleLevel: 'L0_PLATFORM' })
+      : request.prisma;
 
     const result = await DiscountAndInvoiceService.approveAndCreditInvoice(
-      tenantId,
+      targetTenantId,
       invoiceId,
-      body
+      {
+        approvedBy: request.user?.name || request.user?.email || 'Sidat Super User',
+        reason: body.reason
+      },
+      targetPrisma
     );
     return { status: 'success', data: result };
   });

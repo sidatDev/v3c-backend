@@ -1,14 +1,14 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
 import bcrypt from 'bcrypt';
 import { randomUUID, randomBytes } from 'crypto';
-import prisma from '../lib/prisma';
-import { signToken, getCookieOptions, signTempMfaToken, verifyTempMfaToken } from '../utils/jwt';
+import { prismaAuth, prismaApp } from '../lib/prisma';
+import { createScopedPrismaClient } from '../lib/prismaScoped';
+import { getCookieOptions, signTempMfaToken, verifyTempMfaToken } from '../utils/jwt';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { generateMfaSetup, verifyMfaCode } from '../services/mfaService';
 import { issueAuthTokens, rotateRefreshToken, revokeRefreshToken } from '../services/tokenService';
 import { logAudit } from '../lib/audit';
-
 
 // Helper to generate a slug from tenant name
 const slugify = (text: string) => {
@@ -21,7 +21,7 @@ const slugify = (text: string) => {
 export default async function authRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
   
   // @route   POST /api/auth/signup
-  // @desc    Register a new tenant manager and create tenant account
+  // @desc    Register a new tenant manager and create tenant account under scoped RLS
   fastify.post('/signup', async (request, reply) => {
     const { name, email, password, companyName } = request.body as any;
 
@@ -29,14 +29,14 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Please provide all required fields.', 400);
     }
 
-    // Check if user already exists
-    const existingUser = await prisma.user.findUnique({ where: { email } });
+    // Check if user already exists (least-privileged auth lookup)
+    const existingUser = await prismaAuth.user.findUnique({ where: { email } });
     if (existingUser) {
       throw new AppError('Email is already registered.', 400);
     }
 
     const tenantSlug = slugify(companyName);
-    const existingTenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
+    const existingTenant = await prismaAuth.tenant.findUnique({ where: { slug: tenantSlug } });
     if (existingTenant) {
       throw new AppError('A company with this name already exists. Please choose another name.', 400);
     }
@@ -45,17 +45,22 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     const hashedPassword = await bcrypt.hash(password, 12);
 
     // Get Manager Role ID
-    const managerRole = await prisma.role.findFirst({
+    const managerRole = await prismaAuth.role.findFirst({
       where: { name: 'manager', isSystem: true }
     });
     if (!managerRole) {
       throw new AppError('System roles not seeded. Please contact system administrator.', 500);
     }
 
-    // Execute signup inside transaction
-    const result = await prisma.$transaction(async (tx) => {
-      const tenantId = randomUUID();
+    const tenantId = randomUUID();
 
+    // Execute signup inside scoped RLS transaction using prismaApp (NOBYPASSRLS)
+    const scopedPrisma = createScopedPrismaClient({
+      tenantId,
+      roleLevel: 'L2_COMPANY',
+    }, prismaApp);
+
+    const result = await scopedPrisma.$scopedTransaction(async (tx: any) => {
       // 1. Create Tenant
       const tenant = await tx.tenant.create({
         data: {
@@ -85,7 +90,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
           name,
           email,
           password: hashedPassword,
-          role: 'manager', // backward compatibility
+          role: 'manager',
           status: 'active',
           tenantId,
           updatedAt: new Date()
@@ -119,42 +124,17 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       return { user, tenant };
     });
 
-    // Get permissions for the manager role
-    const permissionsRes = await prisma.rolePermission.findMany({
-      where: { roleId: managerRole.id },
-      include: { Permission: true }
-    });
-    const permissions = permissionsRes.map(p => `${p.Permission.resource}:${p.Permission.action}`);
+    // Issue auth tokens via least-privileged token service (DRY)
+    const authResult = await issueAuthTokens(
+      {
+        ...result.user,
+        Tenant: result.tenant,
+      },
+      request.ip || null,
+      request.headers['user-agent'] || null
+    );
 
-    // Create session token
-    const tokenPayload = {
-      userId: result.user.id,
-      id: result.user.id,
-      name: result.user.name,
-      email: result.user.email,
-      tenantId: result.tenant.id,
-      groupId: result.tenant.groupId || null,
-      departmentId: result.user.departmentId || null,
-      role: 'manager',
-      roleLevel: managerRole.level || 'L2_COMPANY',
-      permissions
-    };
-    const token = signToken(tokenPayload);
-
-    // Save session in database
-    await prisma.userSession.create({
-      data: {
-        id: randomUUID(),
-        userId: result.user.id,
-        tenantId: result.tenant.id,
-        token,
-        ipAddress: request.ip || null,
-        userAgent: request.headers['user-agent'] || null,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 hours
-      }
-    });
-
-    // Log the signup action
+    // Audit log
     request.auditLog = {
       action: 'SIGNUP',
       resourceType: 'User',
@@ -164,31 +144,22 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
 
     // Set JWT cookie and respond
     const cookieOpts = getCookieOptions();
-    reply.setCookie('token', token, cookieOpts);
+    reply.setCookie('token', authResult.token, cookieOpts);
     
     return {
       status: 'success',
       data: {
-        token,
-        user: {
-          id: result.user.id,
-          name: result.user.name,
-          email: result.user.email,
-          role: 'manager',
-          roleLevel: managerRole.level || 'L2_COMPANY',
-          tenantId: result.tenant.id,
-          groupId: result.tenant.groupId || null,
-          departmentId: result.user.departmentId || null,
-          tenantSlug: result.tenant.slug,
-          companyName: result.tenant.name
-        },
-        permissions
+        token: authResult.token,
+        refreshToken: authResult.refreshToken,
+        expiresIn: authResult.expiresIn,
+        user: authResult.user,
+        permissions: authResult.permissions
       }
     };
   });
 
   // @route   POST /api/auth/login
-  // @desc    Log in user and establish active session (or request MFA code)
+  // @desc    Log in user and establish active session (or request MFA code) via prismaAuth
   fastify.post('/login', async (request, reply) => {
     const { email, password, rememberMe } = request.body as any;
 
@@ -196,8 +167,8 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Please provide email and password.', 400);
     }
 
-    // Find user
-    const user = await prisma.user.findUnique({
+    // Find user using least-privileged authentication client
+    const user = await prismaAuth.user.findUnique({
       where: { email },
       include: {
         Tenant: true,
@@ -219,7 +190,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       };
     }
 
-    // Issue short-lived JWT (1h) and long-lived refresh token (7d)
+    // Issue short-lived JWT (1h) and long-lived refresh token (7d) via prismaAuth
     const authResult = await issueAuthTokens(
       user,
       request.ip || null,
@@ -227,14 +198,14 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     );
 
     // Update user lastLogin
-    await prisma.user.update({
+    await prismaAuth.user.update({
       where: { id: user.id },
       data: { lastLogin: new Date() },
     });
 
     // Append-only audit log
     await logAudit(
-      prisma,
+      prismaAuth,
       user.id,
       'USER_LOGIN',
       'User',
@@ -274,7 +245,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Invalid or expired MFA session. Please log in again.', 401);
     }
 
-    const user = await prisma.user.findUnique({
+    const user = await prismaAuth.user.findUnique({
       where: { id: payload.userId },
       include: {
         Tenant: true,
@@ -298,13 +269,13 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       request.headers['user-agent'] || null
     );
 
-    await prisma.user.update({
+    await prismaAuth.user.update({
       where: { id: user.id },
       data: { lastLogin: new Date() },
     });
 
     await logAudit(
-      prisma,
+      prismaAuth,
       user.id,
       'USER_LOGIN_MFA',
       'User',
@@ -326,7 +297,6 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       },
     };
   });
-
 
   // @route   GET /api/auth/me
   // @desc    Get current user profile and permissions from session
@@ -350,7 +320,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     }
 
     const userPayload = request.user!;
-    const user = await prisma.user.findUnique({
+    const user = await prismaAuth.user.findUnique({
       where: { id: userPayload.userId },
       include: {
         Tenant: true,
@@ -405,8 +375,8 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     }
 
     if (token) {
-      // Invalidate session in DB
-      await prisma.userSession.updateMany({
+      // Invalidate session in DB via prismaAuth
+      await prismaAuth.userSession.updateMany({
         where: { token, isActive: true },
         data: { isActive: false },
       });
@@ -423,7 +393,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
   });
 
   // @route   POST /api/auth/refresh
-  // @desc    Rotate refresh token and issue a new short-lived JWT
+  // @desc    Rotate refresh token and issue a new short-lived JWT via prismaAuth
   fastify.post('/refresh', async (request, reply) => {
     const { refreshToken } = (request.body as any) || {};
 
@@ -448,7 +418,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
   // @route   POST /api/auth/mfa/setup
   // @desc    Generate TOTP secret and QR code for scanning
   fastify.post('/mfa/setup', { preHandler: protect }, async (request, reply) => {
-    const user = await prisma.user.findUnique({
+    const user = await request.prisma.user.findUnique({
       where: { id: request.user!.userId },
       select: { email: true, mfaEnabled: true },
     });
@@ -479,7 +449,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Invalid MFA verification code.', 400);
     }
 
-    await prisma.user.update({
+    await request.prisma.user.update({
       where: { id: request.user!.userId },
       data: {
         mfaEnabled: true,
@@ -488,7 +458,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     });
 
     await logAudit(
-      prisma,
+      request.prisma,
       request.user!.userId,
       'MFA_ENABLED',
       'User',
@@ -512,13 +482,13 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Please provide your 6-digit MFA verification code.', 400);
     }
 
-    const user = await prisma.user.findUnique({
+    const user = await request.prisma.user.findUnique({
       where: { id: request.user!.userId },
       select: { mfaEnabled: true, mfaSecret: true },
     });
 
     if (!user || !user.mfaEnabled || !user.mfaSecret) {
-      throw new AppError('MFA is not enabled on this account.', 400);
+      throw new AppError('MFA is not enabled on this account.', 401);
     }
 
     const isValid = verifyMfaCode(user.mfaSecret, String(token));
@@ -526,7 +496,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Invalid MFA verification code.', 400);
     }
 
-    await prisma.user.update({
+    await request.prisma.user.update({
       where: { id: request.user!.userId },
       data: {
         mfaEnabled: false,
@@ -535,7 +505,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     });
 
     await logAudit(
-      prisma,
+      request.prisma,
       request.user!.userId,
       'MFA_DISABLED',
       'User',
@@ -550,7 +520,6 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     };
   });
 
-
   // @route   POST /api/auth/forgot-password
   // @desc    Generate password reset token and return connection info
   fastify.post('/forgot-password', async (request, reply) => {
@@ -559,7 +528,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Please provide an email address.', 400);
     }
 
-    const user = await prisma.user.findUnique({ where: { email } });
+    const user = await prismaAuth.user.findUnique({ where: { email } });
     if (!user) {
       // Return 200 even if email doesn't exist for security reasons (prevents enumeration)
       return {
@@ -571,7 +540,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     const resetToken = randomBytes(32).toString('hex');
     const resetExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
 
-    await prisma.user.update({
+    await prismaAuth.user.update({
       where: { id: user.id },
       data: {
         passwordResetToken: resetToken,
@@ -585,7 +554,6 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     return {
       status: 'success',
       message: 'Password reset link generated.',
-      // For development, we return the token in the response payload to allow easy testing.
       ...(process.env.NODE_ENV !== 'production' && { resetUrl, resetToken })
     };
   });
@@ -599,7 +567,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Token and password are required.', 400);
     }
 
-    const user = await prisma.user.findUnique({
+    const user = await prismaAuth.user.findUnique({
       where: { passwordResetToken: token }
     });
 
@@ -607,9 +575,9 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       throw new AppError('Token is invalid or has expired.', 400);
     }
 
-    // Update password
+    // Update password via prismaAuth
     const hashedPassword = await bcrypt.hash(password, 12);
-    await prisma.user.update({
+    await prismaAuth.user.update({
       where: { id: user.id },
       data: {
         password: hashedPassword,
@@ -618,8 +586,8 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       }
     });
 
-    // Revoke all active sessions for this user
-    await prisma.userSession.updateMany({
+    // Revoke all active sessions for this user via prismaAuth
+    await prismaAuth.userSession.updateMany({
       where: { userId: user.id, isActive: true },
       data: { isActive: false }
     });
@@ -639,13 +607,13 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     let tenants: { id: string; name: string; slug: string; status: string }[] = [];
 
     if (roleLevel === 'L0_PLATFORM') {
-      tenants = await prisma.tenant.findMany({
+      tenants = await prismaAuth.tenant.findMany({
         select: { id: true, name: true, slug: true, status: true },
         orderBy: { name: 'asc' }
       });
     } else if (roleLevel === 'L1_GROUP') {
       tenants = user.groupId
-        ? await prisma.tenant.findMany({
+        ? await prismaAuth.tenant.findMany({
             where: { groupId: user.groupId },
             select: { id: true, name: true, slug: true, status: true },
             orderBy: { name: 'asc' }
@@ -653,7 +621,7 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
         : [];
     } else {
       if (user.tenantId) {
-        const tenant = await prisma.tenant.findUnique({
+        const tenant = await request.prisma.tenant.findUnique({
           where: { id: user.tenantId },
           select: { id: true, name: true, slug: true, status: true }
         });
@@ -667,4 +635,3 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
     };
   });
 }
-

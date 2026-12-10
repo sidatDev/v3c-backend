@@ -1,34 +1,21 @@
 import { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
 import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
+import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
-
-async function resolveOptionalAuthUser(request: FastifyRequest) {
-  if (!request.user && (request.headers.authorization || request.cookies?.token)) {
-    try {
-      await protect(request, {} as any);
-    } catch (_) {}
-  }
-  const headerTenant = request.headers['x-tenant-id'];
-  const explicitTenant = Array.isArray(headerTenant) ? headerTenant[0] : headerTenant;
-
-  if (request.user) {
-    return request.user;
-  }
-
-  return {
-    userId: 0,
-    tenantId: explicitTenant?.trim() || '8a123d29-99da-4db4-9141-8f6bb9b7233a',
-    role: 'admin',
-    roleLevel: 'L2_COMPANY',
-  } as any;
-}
 
 function buildWhereConditions(user: any, queryParams: any) {
   const { tenantId: targetTenantId, period, startDate: reqStart, endDate: reqEnd } = queryParams;
 
   let baseWhere: any = {};
   if (targetTenantId && targetTenantId !== 'all') {
+    const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+    if (roleLevel !== 'L0_PLATFORM' && roleLevel !== 'L1_GROUP') {
+      const allowedTenant = user.activeTenantId || user.tenantId;
+      if (allowedTenant && targetTenantId !== allowedTenant) {
+        throw new AppError('Cross-tenant access denied: You cannot view analytics for another tenant.', 403);
+      }
+    }
     baseWhere.tenantId = targetTenantId;
   }
 
@@ -275,8 +262,8 @@ export default async function analyticsRoutes(fastify: FastifyInstance, options:
 
   // @route   GET /api/analytics/csat-and-gaps
   // @desc    Phase 7: Get CSAT Quality Scorecard, KB Gap Detection (Learning Loop), and Group Rollup
-  fastify.get('/csat-and-gaps', async (request, reply) => {
-    const user = await resolveOptionalAuthUser(request);
+  fastify.get('/csat-and-gaps', { preHandler: protect }, async (request, reply) => {
+    const user = request.user!;
     const query = (request.query || {}) as any;
     const { logWhere, whereTenant } = buildWhereConditions(user, query);
 
@@ -400,8 +387,8 @@ export default async function analyticsRoutes(fastify: FastifyInstance, options:
 
   // @route   GET /api/analytics/export-report
   // @desc    Phase 7: Export comprehensive Company/Group CSV report (Sessions, Tokens, CSAT, Escalations)
-  fastify.get('/export-report', async (request, reply) => {
-    const user = await resolveOptionalAuthUser(request);
+  fastify.get('/export-report', { preHandler: protect }, async (request, reply) => {
+    const user = request.user!;
     const query = (request.query || {}) as any;
     const { sessionWhere } = buildWhereConditions(user, query);
 

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import prisma from '../lib/prisma';
+import { prismaAuth } from '../lib/prisma';
 import { signToken, TokenPayload } from '../utils/jwt';
 import { AppError } from '../middleware/error';
 
@@ -31,7 +31,7 @@ export interface AuthTokensResult {
  * Resolves the user's primary role, role level, and permissions list.
  */
 export const resolveUserRolesAndPermissions = async (userId: number) => {
-  const userRoles = await prisma.userRole.findMany({
+  const userRoles = await prismaAuth.userRole.findMany({
     where: { userId },
     include: { Role: true },
   });
@@ -59,7 +59,7 @@ export const resolveUserRolesAndPermissions = async (userId: number) => {
   }
 
   const roleIds = userRoles.map((ur) => ur.roleId);
-  const rolePermissions = await prisma.rolePermission.findMany({
+  const rolePermissions = await prismaAuth.rolePermission.findMany({
     where: { roleId: { in: roleIds } },
     include: { Permission: true },
   });
@@ -101,7 +101,7 @@ export const issueAuthTokens = async (
   const expiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
 
   // Store hashed refresh token in database
-  await prisma.refreshToken.create({
+  await prismaAuth.refreshToken.create({
     data: {
       token: hashedToken,
       userId: user.id,
@@ -110,7 +110,7 @@ export const issueAuthTokens = async (
   });
 
   // Track session in userSession table for backward compatibility
-  await prisma.userSession.create({
+  await prismaAuth.userSession.create({
     data: {
       id: crypto.randomUUID(),
       userId: user.id,
@@ -156,7 +156,7 @@ export const rotateRefreshToken = async (
 
   const hashedToken = hashRefreshToken(rawRefreshToken);
 
-  const existingToken = await prisma.refreshToken.findUnique({
+  const existingToken = await prismaAuth.refreshToken.findUnique({
     where: { token: hashedToken },
     include: {
       User: {
@@ -173,7 +173,7 @@ export const rotateRefreshToken = async (
   }
 
   // Revoke the old refresh token (Strict Single-Use Rotation)
-  await prisma.refreshToken.update({
+  await prismaAuth.refreshToken.update({
     where: { id: existingToken.id },
     data: { revoked: true },
   });
@@ -199,7 +199,7 @@ export const revokeRefreshToken = async (rawRefreshToken: string): Promise<void>
   if (!rawRefreshToken) return;
 
   const hashedToken = hashRefreshToken(rawRefreshToken);
-  await prisma.refreshToken.updateMany({
+  await prismaAuth.refreshToken.updateMany({
     where: { token: hashedToken },
     data: { revoked: true },
   });

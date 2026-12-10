@@ -1,5 +1,6 @@
 import { TokenPayload } from '../utils/jwt';
 import { AuditDetails } from '../middleware/audit';
+import { ScopedPrismaClient } from '../lib/prismaScoped';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -11,5 +12,6 @@ declare module 'fastify' {
       activeTenantId?: string | null;
     };
     auditLog?: AuditDetails;
+    prisma?: ScopedPrismaClient;
   }
 }

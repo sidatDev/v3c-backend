@@ -4,6 +4,8 @@
  * noise filtering, intent routing, and response timing for the Realtime voice assistant.
  */
 
+import { normalizeBrandAndDomainTerms, ROMAN_URDU_TOKENS } from '../../utils/queryTranslator';
+
 const FILLER_PATTERNS: RegExp[] = [
   /^[\s\.\,\?\!\-\_\:\;\"]+$/,
   /^(a+h*|u+h*|h+m+|o+h*|e+r+|a+a+|u+m+|h+u+m+|h+m+m+)\.?$/i,
@@ -12,16 +14,7 @@ const FILLER_PATTERNS: RegExp[] = [
   /^[\(\[\{].*[\)\]\}]$/,
 ];
 
-const ROMAN_URDU_KEYWORDS = new Set([
-  'kya', 'kia', 'kaise', 'kis', 'hai', 'hain', 'kiya', 'apki', 'aapki', 'madad',
-  'batao', 'bataen', 'bataeyn', 'chahiye', 'mein', 'hoon', 'hun', 'sab',
-  'sahib', 'bhai', 'sirf', 'aur', 'yeh', 'woh', 'raha', 'rahi', 'taraf',
-  'zaroorat', 'takaful', 'bima', 'beema', 'jis', 'jo', 'terah', 'tarah',
-  'ko', 'ke', 'ki', 'se', 'shukriya', 'karo', 'karen', 'gaya', 'gayi',
-  'mujhe', 'humey', 'unko', 'is', 'us', 'kab', 'kahan', 'kyun', 'mera',
-  'meri', 'mere', 'sakti', 'saktee', 'sakta', 'mil', 'manga', 'baare',
-  'karna', 'karni', 'chahta', 'chahti', 'apne', 'apni', 'ka', 'bhi', 'hoga', 'hogi'
-]);
+const ROMAN_URDU_KEYWORDS = ROMAN_URDU_TOKENS;
 
 const GREETING_PATTERNS: RegExp[] = [
   /\b(assalam|salam|alaikum|walekum|walaikum|hello|hi|hey|greetings|good\s*(morning|afternoon|evening|day))\b/i,
@@ -111,36 +104,15 @@ export function isConversationalAffirmation(text: string): boolean {
  * e.g., "ASU general" -> "EFU General", "A S U" -> "EFU", "AFU" -> "EFU"
  */
 export function normalizePhoneticDomainTerms(text: string): string {
-  if (!text) return text;
-  let normalized = text;
-  normalized = normalized.replace(/\b(a\s*s\s*u|asu|a\s*f\s*u|afu)\b/gi, 'EFU');
-  return normalized;
+  return normalizeBrandAndDomainTerms(text);
 }
 
 /**
- * Normalizes common Urdu transliterations of Sidat terms into English domain terms
- * specifically for vector search retrieval embeddings.
+ * Normalizes common Urdu/Devanagari transliterations and phonetic variations
+ * of company, brand, and product names into English domain terms.
  */
 export function normalizeSidatTerms(query: string): string {
-  if (!query) return query;
-  let normalized = query;
-
-  // Sidat transliterations: "صداد" / "سداد" / "سڈات" -> "Sidat"
-  normalized = normalized.replace(/(صداد|سداد|سڈات)/gu, 'Sidat');
-
-  // Sprintly transliterations: "اسپرینٹلی" / "سپرینٹلی" / "سپرینکلیکی" / "سپرنٹلی" / "سپرنٹ لی" -> "Sprintly"
-  normalized = normalized.replace(/(اسپرینٹلی|سپرینٹلی|سپرینکلیکی|سپرنٹلی|سپرنٹ لی)/gu, 'Sprintly');
-
-  // Technologies: "ٹیکنالوجیز" / "ٹیکنالوجی" -> "Technologies"
-  normalized = normalized.replace(/(ٹیکنالوجیز|ٹیکنالوجی)/gu, 'Technologies');
-
-  // Services: "سرویسز" / "سروسز" / "سروس" -> "services"
-  normalized = normalized.replace(/(سرویسز|سروسز|سروس)/gu, 'services');
-
-  // Product: "پروڈکٹ" / "پروڈکٹس" -> "product"
-  normalized = normalized.replace(/(پروڈکٹ|پروڈکٹس)/gu, 'product');
-
-  return normalized;
+  return normalizeBrandAndDomainTerms(query);
 }
 
 /**
@@ -165,15 +137,12 @@ export function contextualizeQuery(text: string, previousTurnText?: string): str
 }
 
 /**
- * Normalizes Devanagari (Hindi) script characters that Whisper may emit.
+ * Preserves Devanagari (Hindi) script characters emitted by Whisper instead of deleting them,
+ * normalizing whitespace and known brand/domain transliterations so they can be translated cleanly.
  */
 export function normalizeHindiToUrdu(text: string): string {
   if (!text) return '';
-  const containsDevanagari = /[\u0900-\u097F]/.test(text);
-  if (!containsDevanagari) return text;
-
-  const cleaned = text.replace(/[\u0900-\u097F]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return cleaned;
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 /**

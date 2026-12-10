@@ -9,8 +9,16 @@ import OpenAI from 'openai';
 import prisma from '../../lib/prisma';
 import { decrypt } from '../../lib/crypto';
 import { openai as platformOpenAi } from '../../utils/openai';
+import { AppError } from '../../middleware/error';
 
 export type ByokKeySource = 'byok_openai' | 'byok_openrouter' | 'platform_default';
+
+export interface RoutedTtsClient {
+  client: OpenAI;
+  model: 'gpt-4o-mini-tts';
+  keySource: 'byok_openai' | 'platform_default';
+  isByok: boolean;
+}
 
 export interface TenantByokConfig {
   openaiApiKey?: string;
@@ -143,6 +151,44 @@ export class ByokRouterService {
       keySource: 'platform_default',
       isByok: false,
     };
+  }
+
+  /**
+   * Resolves the OpenAI TTS client (`POST /v1/audio/speech` with `gpt-4o-mini-tts`) for a tenant.
+   * Uses tenant BYOK `OPENAI_API_KEY` if present in the AES-256-GCM Secret vault,
+   * otherwise falls back to platform `process.env.OPENAI_API_KEY`.
+   * Throws an explicit 401 AppError if no valid OpenAI API key is configured.
+   */
+  static async resolveTtsClient(tenantId?: string): Promise<RoutedTtsClient> {
+    const byok = await this.getTenantByokConfig(tenantId);
+
+    if (byok.openaiApiKey && byok.openaiApiKey !== 'dummy-key-for-initialization') {
+      const client = new OpenAI({
+        apiKey: byok.openaiApiKey,
+        timeout: 25000,
+      });
+      return {
+        client,
+        model: 'gpt-4o-mini-tts',
+        keySource: 'byok_openai',
+        isByok: true,
+      };
+    }
+
+    const platformKey = process.env.OPENAI_API_KEY?.trim();
+    if (platformKey && platformKey !== 'dummy-key-for-initialization') {
+      return {
+        client: platformOpenAi,
+        model: 'gpt-4o-mini-tts',
+        keySource: 'platform_default',
+        isByok: false,
+      };
+    }
+
+    throw new AppError(
+      'OpenAI TTS API key is missing. Configure OPENAI_API_KEY in the Tenant BYOK Vault or Platform environment.',
+      401
+    );
   }
 
   /**

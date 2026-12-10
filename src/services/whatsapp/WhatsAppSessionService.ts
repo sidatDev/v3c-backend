@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import prisma from '../../lib/prisma';
+import { ScopedPrismaClient } from '../../lib/prismaScoped';
 
 export interface WhatsAppSessionContext {
   tenant: any;
@@ -10,80 +10,84 @@ export interface WhatsAppSessionContext {
 }
 
 /**
- * Resolves tenant, agent, visitor, and persistent visitor session for a WhatsApp sender.
+ * Resolves tenant, agent, visitor, and persistent visitor session for a WhatsApp sender
+ * using validated ScopedPrismaClient enforcing PostgreSQL RLS.
  */
-export async function resolveWhatsAppSession(waId: string): Promise<WhatsAppSessionContext | null> {
-  const defaultSlug = process.env.WHATSAPP_DEFAULT_TENANT_SLUG || 'test-company-a';
-
-  const tenant = await prisma.tenant.findFirst({
-    where: { slug: defaultSlug },
-  });
-
-  if (!tenant) {
-    console.error(`[WHATSAPP SESSION ERROR] Default tenant not found for slug '${defaultSlug}'.`);
-    return null;
+export async function resolveWhatsAppSession(
+  dbClient: ScopedPrismaClient,
+  waId: string,
+  tenantId: string
+): Promise<WhatsAppSessionContext | null> {
+  if (!dbClient || typeof (dbClient as any).$transaction !== 'function') {
+    throw new Error('Unauthorized: Validated database context (ScopedPrismaClient) is required');
   }
 
-  // Find active agent for this tenant
+  if (!tenantId) {
+    throw new Error('Unauthorized: Validated tenantId is required for WhatsApp session resolution');
+  }
+
+  // Find active agent for this tenant under RLS
   const agent =
-    (await prisma.agent.findFirst({
-      where: { tenantId: tenant.id, isActive: true },
+    (await dbClient.agent.findFirst({
+      where: { tenantId, isActive: true },
       orderBy: { updatedAt: 'desc' },
     })) ||
-    (await prisma.agent.findFirst({
-      where: { tenantId: tenant.id },
+    (await dbClient.agent.findFirst({
+      where: { tenantId },
       orderBy: { updatedAt: 'desc' },
     }));
 
-  const domain = await prisma.domain.findFirst({
-    where: { tenantId: tenant.id },
+  const domain = await dbClient.domain.findFirst({
+    where: { tenantId },
   });
 
-  // Find or create persistent Visitor keyed by wa-<waId>
-  const visitorSecureId = `wa-${waId}`;
-  let visitor = await prisma.visitor.findFirst({
+  // Find or create persistent Visitor keyed by wa-<tenantId>-<waId> for strict multi-tenant uniqueness
+  const visitorSecureId = `wa-${tenantId}-${waId}`;
+  let visitor = await dbClient.visitor.findFirst({
     where: {
       secureId: visitorSecureId,
-      tenantId: tenant.id,
+      tenantId,
     },
   });
 
   const now = new Date();
 
   if (!visitor) {
-    visitor = await prisma.visitor.create({
+    visitor = await dbClient.visitor.create({
       data: {
         secureId: visitorSecureId,
-        tenantId: tenant.id,
+        tenantId,
         domainId: domain?.id || null,
         lastActivity: now,
         updatedAt: now,
       },
     });
   } else {
-    await prisma.visitor.update({
+    await dbClient.visitor.update({
       where: { id: visitor.id },
       data: { lastActivity: now },
     });
   }
 
-  // Find latest session for this visitor and tenant, or create one
-  let session = await prisma.visitorSession.findFirst({
+  // Find latest WhatsApp session for this visitor and tenant, or create one
+  let session = await dbClient.visitorSession.findFirst({
     where: {
       visitorId: visitor.id,
-      tenantId: tenant.id,
+      tenantId,
+      channel: 'whatsapp',
     },
     orderBy: { createdAt: 'desc' },
   });
 
   if (!session) {
-    session = await prisma.visitorSession.create({
+    session = await dbClient.visitorSession.create({
       data: {
         secureId: `sess-wa-${randomUUID()}`,
         visitorId: visitor.id,
-        tenantId: tenant.id,
+        tenantId,
         domainId: domain?.id || null,
         aiAgentId: agent?.id || null,
+        channel: 'whatsapp',
         startedAt: now,
         updatedAt: now,
       },
@@ -91,7 +95,7 @@ export async function resolveWhatsAppSession(waId: string): Promise<WhatsAppSess
   }
 
   return {
-    tenant,
+    tenant: { id: tenantId },
     agent,
     domain,
     visitor,

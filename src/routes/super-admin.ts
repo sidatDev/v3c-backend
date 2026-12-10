@@ -67,7 +67,7 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       }),
       prisma.aiLog.groupBy({
         by: ['tenantId'],
-        where: applyTenantScope({ ...logWhere, tenantId: { not: null } }, request.user),
+        where: applyTenantScope(logWhere, request.user),
         _count: { id: true },
         _sum: { promptTokens: true, completionTokens: true, estimatedCost: true }
       })

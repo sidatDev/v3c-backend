@@ -1,7 +1,6 @@
 import { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
 import bcrypt from 'bcrypt';
 import { randomUUID } from 'crypto';
-import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { uploadFileToS3 } from '../utils/s3';
@@ -10,34 +9,29 @@ import {
   OtpPurpose,
 } from '../services/security/OtpVerificationService';
 
-async function resolveAccountContext(request: FastifyRequest): Promise<{
+function resolveAccountContext(request: FastifyRequest): {
   tenantId: string;
   userId: number;
-}> {
-  const headerTenant = request.headers['x-tenant-id'];
-  const explicitTenantId = Array.isArray(headerTenant) ? headerTenant[0] : headerTenant;
-
-  if (!request.user && (request.headers.authorization || request.cookies?.token)) {
-    try {
-      await protect(request, {} as any);
-    } catch (_) {}
+} {
+  if (!request.user || !request.user.userId) {
+    throw new AppError('Authentication required to access account settings.', 401);
   }
 
-  const tenantId =
-    explicitTenantId?.trim() ||
-    request.user?.activeTenantId ||
-    request.user?.tenantId ||
-    '8a123d29-99da-4db4-9141-8f6bb9b7233a';
-  const userId = request.user?.userId || 1;
+  const tenantId = request.user.activeTenantId || request.user.tenantId;
+  if (!tenantId) {
+    throw new AppError('Tenant context is required for account operations.', 400);
+  }
 
-  return { tenantId, userId };
+  return { tenantId, userId: request.user.userId };
 }
 
 export default async function accountRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
   // @route   GET /api/account/profile
   fastify.get('/profile', { preHandler: protect }, async (request, reply) => {
     const userId = request.user!.userId;
-    const user = await prisma.user.findUnique({
+    const db = request.prisma;
+
+    const user = await db.user.findUnique({
       where: { id: userId },
       select: {
         id: true,
@@ -59,6 +53,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
   // @desc    Update profile (Name, Phone, SeaweedFS S3 Avatar)
   fastify.put('/profile', { preHandler: protect }, async (request, reply) => {
     const userId = request.user!.userId;
+    const db = request.prisma;
     const isMultipart = request.isMultipart();
 
     let name: string | undefined;
@@ -91,7 +86,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
       phone = body.phone;
     }
 
-    const updated = await prisma.user.update({
+    const updated = await db.user.update({
       where: { id: userId },
       data: {
         ...(name ? { name } : {}),
@@ -115,11 +110,8 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
   // @route   PUT /api/account/password
   // @desc    Update password (enforces OTP verification when tenant policy requires it)
   fastify.put('/password', { preHandler: protect }, async (request, reply) => {
-    const userId = request.user!.userId;
-    const tenantId =
-      request.user?.activeTenantId ||
-      request.user?.tenantId ||
-      '8a123d29-99da-4db4-9141-8f6bb9b7233a';
+    const { tenantId, userId } = resolveAccountContext(request);
+    const db = request.prisma;
     const { currentPassword, newPassword, otpCode } = request.body as any;
 
     if (!currentPassword || !newPassword) {
@@ -130,7 +122,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
       throw new AppError('New password must be at least 8 characters long.', 400);
     }
 
-    const policy = await OtpVerificationService.getPolicy(tenantId);
+    const policy = await OtpVerificationService.getPolicy(tenantId, db);
     const subjectId = `user_${userId}`;
 
     if (policy.enforceOnAdminPasswordChange) {
@@ -140,6 +132,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
           subjectId,
           purpose: 'password_change',
           code: String(otpCode),
+          db,
         });
         if (!check.verified) {
           throw new AppError(check.reason, 403);
@@ -152,7 +145,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
       }
     }
 
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await db.user.findUnique({ where: { id: userId } });
     if (!user) throw new AppError('User not found', 404);
 
     const isMatch = await bcrypt.compare(currentPassword, user.password);
@@ -161,7 +154,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
     }
 
     const hashed = await bcrypt.hash(newPassword, 10);
-    await prisma.user.update({
+    await db.user.update({
       where: { id: userId },
       data: { password: hashed, updatedAt: new Date() },
     });
@@ -173,25 +166,25 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
 
   // @route   GET /api/account/otp-config
   // @desc    Get Orchestrator & Admin OTP Verification Policy (Blueprint Sec 4.2 & 4.6)
-  fastify.get('/otp-config', async (request, reply) => {
-    const { tenantId } = await resolveAccountContext(request);
-    const policy = await OtpVerificationService.getPolicy(tenantId);
+  fastify.get('/otp-config', { preHandler: protect }, async (request, reply) => {
+    const { tenantId } = resolveAccountContext(request);
+    const policy = await OtpVerificationService.getPolicy(tenantId, request.prisma);
     return { status: 'success', data: policy };
   });
 
   // @route   PUT /api/account/otp-config
   // @desc    Update Orchestrator & Admin OTP Verification Policy
-  fastify.put('/otp-config', async (request, reply) => {
-    const { tenantId } = await resolveAccountContext(request);
+  fastify.put('/otp-config', { preHandler: protect }, async (request, reply) => {
+    const { tenantId } = resolveAccountContext(request);
     const body = (request.body || {}) as any;
-    const updated = await OtpVerificationService.savePolicy(tenantId, body);
+    const updated = await OtpVerificationService.savePolicy(tenantId, body, request.prisma);
     return { status: 'success', data: updated };
   });
 
   // @route   POST /api/account/otp/request
   // @desc    Issue an OTP challenge before a sensitive account/policy modification
-  fastify.post('/otp/request', async (request, reply) => {
-    const { tenantId, userId } = await resolveAccountContext(request);
+  fastify.post('/otp/request', { preHandler: protect }, async (request, reply) => {
+    const { tenantId, userId } = resolveAccountContext(request);
     const body = (request.body || {}) as {
       purpose?: OtpPurpose;
       subjectId?: string;
@@ -206,6 +199,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
       subjectId,
       purpose,
       targetContact: body.targetContact || request.user?.email || `user_${userId}@v3c.ai`,
+      db: request.prisma,
     });
 
     return { status: 'success', data: challenge };
@@ -213,8 +207,8 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
 
   // @route   POST /api/account/otp/verify
   // @desc    Verify a submitted OTP code for sensitive account or mid-conversation action
-  fastify.post('/otp/verify', async (request, reply) => {
-    const { tenantId, userId } = await resolveAccountContext(request);
+  fastify.post('/otp/verify', { preHandler: protect }, async (request, reply) => {
+    const { tenantId, userId } = resolveAccountContext(request);
     const body = (request.body || {}) as {
       purpose?: OtpPurpose;
       subjectId?: string;
@@ -233,6 +227,7 @@ export default async function accountRoutes(fastify: FastifyInstance, options: F
       subjectId,
       purpose,
       code: body.code,
+      db: request.prisma,
     });
 
     return { status: 'success', data: result };

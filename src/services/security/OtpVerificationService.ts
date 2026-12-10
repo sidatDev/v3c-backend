@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from 'crypto';
-import prisma from '../../lib/prisma';
+import { prismaApp } from '../../lib/prisma';
+import { createScopedPrismaClient } from '../../lib/prismaScoped';
 
 export type OtpPurpose =
   | 'password_change'
@@ -53,6 +54,11 @@ export class OtpVerificationService {
     return `${tenantId}:${subjectId}:${purpose}`;
   }
 
+  private static getClient(tenantId: string, customDb?: any) {
+    if (customDb) return customDb;
+    return createScopedPrismaClient({ tenantId, roleLevel: 'L2_COMPANY' }, prismaApp);
+  }
+
   static getDefaultPolicy(): OtpPolicyConfig {
     return {
       otpLength: 6,
@@ -64,13 +70,14 @@ export class OtpVerificationService {
     };
   }
 
-  static async getPolicy(tenantId: string): Promise<OtpPolicyConfig> {
-    const config = await prisma.configuration.findFirst({
+  static async getPolicy(tenantId: string, customDb?: any): Promise<OtpPolicyConfig> {
+    const client = this.getClient(tenantId, customDb);
+    const config = await client.configuration.findFirst({
       where: { tenantId, key: OTP_CONFIG_KEY },
     });
     if (!config) {
       const defaults = this.getDefaultPolicy();
-      await this.savePolicy(tenantId, defaults);
+      await this.savePolicy(tenantId, defaults, client);
       return defaults;
     }
     try {
@@ -86,9 +93,11 @@ export class OtpVerificationService {
 
   static async savePolicy(
     tenantId: string,
-    update: Partial<OtpPolicyConfig>
+    update: Partial<OtpPolicyConfig>,
+    customDb?: any
   ): Promise<OtpPolicyConfig> {
-    const existing = await prisma.configuration.findFirst({
+    const client = this.getClient(tenantId, customDb);
+    const existing = await client.configuration.findFirst({
       where: { tenantId, key: OTP_CONFIG_KEY },
     });
     let current = this.getDefaultPolicy();
@@ -114,12 +123,12 @@ export class OtpVerificationService {
     };
 
     if (existing) {
-      await prisma.configuration.update({
+      await client.configuration.update({
         where: { id: existing.id },
         data: { value: JSON.stringify(merged), updatedAt: new Date() },
       });
     } else {
-      await prisma.configuration.create({
+      await client.configuration.create({
         data: {
           tenantId,
           key: OTP_CONFIG_KEY,
@@ -178,8 +187,10 @@ export class OtpVerificationService {
     subjectId: string;
     purpose: OtpPurpose;
     targetContact?: string;
+    db?: any;
   }) {
-    const policy = await this.getPolicy(params.tenantId);
+    const client = this.getClient(params.tenantId, params.db);
+    const policy = await this.getPolicy(params.tenantId, client);
     const min = policy.otpLength === 4 ? 1000 : 100000;
     const max = policy.otpLength === 4 ? 9999 : 999999;
     const code = String(randomInt(min, max + 1));
@@ -206,7 +217,7 @@ export class OtpVerificationService {
     );
 
     // Log notification for audit trail
-    await prisma.notification
+    await client.notification
       .create({
         data: {
           id: randomUUID(),
@@ -240,6 +251,7 @@ export class OtpVerificationService {
     subjectId: string;
     purpose: OtpPurpose;
     code: string;
+    db?: any;
   }): Promise<{
     verified: boolean;
     lockedOut: boolean;
@@ -300,7 +312,8 @@ export class OtpVerificationService {
     record.verifiedUntil = Date.now() + 15 * 60 * 1000;
     activeChallenges.set(key, record);
 
-    await prisma.notification
+    const client = this.getClient(params.tenantId, params.db);
+    await client.notification
       .create({
         data: {
           id: randomUUID(),

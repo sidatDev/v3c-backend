@@ -1,5 +1,4 @@
 import { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
-import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { encrypt, decrypt } from '../lib/crypto';
@@ -12,64 +11,64 @@ function maskSecretValue(val: string): string {
   return `${val.slice(0, 6)}••••••••${val.slice(-4)}`;
 }
 
+/**
+ * Validates caller role and resolves the authorized target tenantId.
+ * Non-L0/L1 callers are strictly locked to their database-verified tenantId.
+ */
+async function resolveTargetTenantId(request: FastifyRequest, requestedTenantId?: string): Promise<string> {
+  const user = request.user;
+  if (!user) {
+    throw new AppError('You are not logged in. Please log in to get access.', 401);
+  }
+
+  const roleLevel = user.roleLevel || (user.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+  const allowedRoles = ['L0_PLATFORM', 'L1_GROUP', 'L2_COMPANY'];
+  if (!allowedRoles.includes(roleLevel)) {
+    throw new AppError('Access denied: You do not have permission to manage API secrets.', 403);
+  }
+
+  const callerTenantId = user.activeTenantId || user.tenantId;
+
+  if (requestedTenantId && requestedTenantId !== callerTenantId) {
+    if (roleLevel === 'L0_PLATFORM') {
+      return requestedTenantId;
+    }
+    if (roleLevel === 'L1_GROUP' && user.groupId) {
+      const db = request.prisma;
+      const tenantInGroup = await db.tenant.findFirst({
+        where: { id: requestedTenantId, groupId: user.groupId },
+        select: { id: true },
+      });
+      if (!tenantInGroup) {
+        throw new AppError('Unauthorized: Target tenant does not belong to your group.', 403);
+      }
+      return requestedTenantId;
+    }
+    throw new AppError('Cross-tenant access denied: You do not have permission to manage secrets for another tenant.', 403);
+  }
+
+  if (!callerTenantId) {
+    throw new AppError('Tenant ID is required.', 400);
+  }
+
+  return callerTenantId;
+}
+
 export default async function secretsRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
-  // Helper to resolve and validate target tenantId based on user role or x-tenant-id header
-  const resolveTargetTenantId = async (request: FastifyRequest, requestedTenantId?: string): Promise<string> => {
-    if (!request.user && (request.headers.authorization || request.cookies?.token)) {
-      try {
-        await protect(request, {} as any);
-      } catch (_) {
-        // Fallback to x-tenant-id if provided
-      }
-    }
-
-    const headerTenant = request.headers['x-tenant-id'];
-    const explicitHeaderTenant = Array.isArray(headerTenant) ? headerTenant[0] : headerTenant;
-    const user = request.user;
-
-    let targetTenantId =
-      requestedTenantId ||
-      explicitHeaderTenant?.trim() ||
-      user?.activeTenantId ||
-      user?.tenantId;
-
-    if (!targetTenantId) {
-      throw new AppError('Tenant ID is required.', 400);
-    }
-
-    // Role-based validation when authenticated user is present
-    if (user && requestedTenantId && requestedTenantId !== user.tenantId) {
-      if (user.roleLevel === 'L0_PLATFORM') {
-        return targetTenantId;
-      }
-      if (user.roleLevel === 'L1_GROUP' && user.groupId) {
-        const tenant = await prisma.tenant.findFirst({
-          where: { id: requestedTenantId, groupId: user.groupId },
-          select: { id: true },
-        });
-        if (!tenant) {
-          throw new AppError('Unauthorized: Target tenant does not belong to your group.', 403);
-        }
-        return targetTenantId;
-      }
-      throw new AppError('Unauthorized to manage secrets for another tenant.', 403);
-    }
-
-    return targetTenantId;
-  };
 
   // @route   GET /api/secrets
   // @desc    List configured BYOK secrets (masked) and active routing status for tenant
-  fastify.get('/', async (request, reply) => {
+  fastify.get('/', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
     const query = (request.query || {}) as { tenantId?: string };
     const tenantId = await resolveTargetTenantId(request, query.tenantId);
 
-    const secrets = await prisma.secret.findMany({
+    const secrets = await db.secret.findMany({
       where: { tenantId },
       orderBy: { updatedAt: 'desc' },
     });
 
-    const items = secrets.map((s) => {
+    const items = secrets.map((s: any) => {
       let maskedValue = '••••••••';
       try {
         const raw = decrypt(s.encryptedValue, s.iv, s.authTag);
@@ -99,7 +98,8 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
 
   // @route   POST /api/secrets
   // @desc    Upsert an encrypted secret (BYOK)
-  fastify.post('/', async (request, reply) => {
+  fastify.post('/', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
     const { keyName, value, tenantId: requestedTenantId } = request.body as any;
 
     if (!keyName || typeof keyName !== 'string' || !value || typeof value !== 'string') {
@@ -111,7 +111,7 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
     // Envelope encryption using AES-256-GCM
     const { encryptedValue, iv, authTag } = encrypt(value.trim());
 
-    const secret = await prisma.secret.upsert({
+    const secret = await db.secret.upsert({
       where: {
         tenantId_keyName: {
           tenantId,
@@ -135,14 +135,14 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
     // Invalidate BYOK cache so AiGateway immediately uses the updated secret
     ByokRouterService.invalidateCache(tenantId);
 
-    if (request.user?.userId) {
+    if (request.user?.userId || request.user?.id) {
       await logAudit(
-        prisma,
-        request.user.userId,
+        db,
+        request.user.userId || request.user.id,
         'SECRET_UPSERTED',
         'Secret',
         secret.id,
-        { keyName, tenantId },
+        { keyName: secret.keyName, tenantId },
         request.ip || null
       );
     }
@@ -159,14 +159,15 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
   });
 
   // @route   GET /api/secrets/:keyName
-  // @desc    Retrieve and decrypt a secret
-  fastify.get('/:keyName', async (request, reply) => {
+  // @desc    Retrieve secret metadata (masked by default; reveal only with explicit parameter)
+  fastify.get('/:keyName', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
     const { keyName } = request.params as { keyName: string };
-    const { tenantId: requestedTenantId } = request.query as { tenantId?: string };
+    const { tenantId: requestedTenantId, reveal } = (request.query || {}) as { tenantId?: string; reveal?: string };
 
     const tenantId = await resolveTargetTenantId(request, requestedTenantId);
 
-    const secret = await prisma.secret.findUnique({
+    const secret = await db.secret.findUnique({
       where: {
         tenantId_keyName: {
           tenantId,
@@ -187,14 +188,17 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
       throw new AppError('Failed to decrypt secret. Master key may have changed or data was corrupted.', 500);
     }
 
-    if (request.user?.userId) {
+    const maskedValue = secret.keyName === 'BYOK_DEFAULT_MODEL' ? decryptedValue : maskSecretValue(decryptedValue);
+    const shouldReveal = reveal === 'true';
+
+    if (request.user?.userId || request.user?.id) {
       await logAudit(
-        prisma,
-        request.user.userId,
-        'SECRET_ACCESSED',
+        db,
+        request.user.userId || request.user.id,
+        shouldReveal ? 'SECRET_REVEALED' : 'SECRET_ACCESSED',
         'Secret',
         secret.id,
-        { keyName: secret.keyName, tenantId },
+        { keyName: secret.keyName, tenantId, revealed: shouldReveal },
         request.ip || null
       );
     }
@@ -203,7 +207,8 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
       status: 'success',
       data: {
         keyName: secret.keyName,
-        value: decryptedValue,
+        value: shouldReveal ? decryptedValue : maskedValue,
+        maskedValue,
         updatedAt: secret.updatedAt,
       },
     };
@@ -211,13 +216,14 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
 
   // @route   DELETE /api/secrets/:keyName
   // @desc    Delete a BYOK secret and revert to platform default key
-  fastify.delete('/:keyName', async (request, reply) => {
+  fastify.delete('/:keyName', { preHandler: protect }, async (request, reply) => {
+    const db = request.prisma;
     const { keyName } = request.params as { keyName: string };
     const { tenantId: requestedTenantId } = (request.query || {}) as { tenantId?: string };
 
     const tenantId = await resolveTargetTenantId(request, requestedTenantId);
 
-    const existing = await prisma.secret.findUnique({
+    const existing = await db.secret.findUnique({
       where: {
         tenantId_keyName: {
           tenantId,
@@ -230,11 +236,23 @@ export default async function secretsRoutes(fastify: FastifyInstance, options: F
       throw new AppError(`Secret '${keyName}' not found for this tenant.`, 404);
     }
 
-    await prisma.secret.delete({
+    await db.secret.delete({
       where: { id: existing.id },
     });
 
     ByokRouterService.invalidateCache(tenantId);
+
+    if (request.user?.userId || request.user?.id) {
+      await logAudit(
+        db,
+        request.user.userId || request.user.id,
+        'SECRET_DELETED',
+        'Secret',
+        existing.id,
+        { keyName, tenantId },
+        request.ip || null
+      );
+    }
 
     return {
       status: 'success',

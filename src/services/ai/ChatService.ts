@@ -5,9 +5,10 @@ import { ConversationService } from './ConversationService';
 import { SecurityShieldService } from '../security/SecurityShieldService';
 import { OtpVerificationService } from '../security/OtpVerificationService';
 import { AiGateway } from './AiGateway';
-import prisma from '../../lib/prisma';
 import { OrchestratorService } from '../orchestrator/OrchestratorService';
 import { ScopeGuard } from '../orchestrator/ScopeGuard';
+import { AppError } from '../../middleware/error';
+import { createScopedPrismaClient, ScopedPrismaClient } from '../../lib/prismaScoped';
 
 export interface ChatMessageParams {
   sessionId?: number;
@@ -17,6 +18,7 @@ export interface ChatMessageParams {
   message: string;
   language?: string;
   interestedClientId?: number;
+  dbClient?: ScopedPrismaClient | any;
 }
 
 export class ChatService {
@@ -30,16 +32,21 @@ export class ChatService {
     topicLinks?: any[];
     humanTakeoverActive?: boolean;
   }> {
-    const { sessionId, agentId, publicKey, slug, message, language = 'en' } = params;
+    const { sessionId, agentId, publicKey, slug, message, language = 'en', dbClient } = params;
 
     // 1. Resolve Tenant Configuration from Cache
     const tenantConfig = await TenantConfigCache.getTenantConfig(publicKey, agentId, slug);
     let { tenantId, agent } = tenantConfig;
 
+    const scopedClient = dbClient || (tenantId ? createScopedPrismaClient({ tenantId, roleLevel: 'PUBLIC_WIDGET' }) : null);
+
     // If agentId is provided, fetch that specific Agent record from the database
     if (agentId) {
-      const specificAgent = await prisma.agent.findUnique({
-        where: { id: agentId },
+      if (!scopedClient) {
+        throw new AppError('Tenant context required to query agent', 400);
+      }
+      const specificAgent = await scopedClient.agent.findFirst({
+        where: { id: agentId, tenantId },
         include: { RetrievalConfig: true }
       });
       if (specificAgent) {
@@ -74,7 +81,7 @@ export class ChatService {
     let summary: string | undefined = undefined;
 
     if (sessionId) {
-      const sessionCtx = await ConversationService.getSessionContext(sessionId, tenantId);
+      const sessionCtx = await ConversationService.getSessionContext(scopedClient, sessionId, tenantId);
       dbSession = sessionCtx.dbSession;
       leadId = sessionCtx.leadId;
       if (!interestedClientId) {
@@ -102,7 +109,7 @@ export class ChatService {
 
       // Save visitor message to DB
       if (dbSession) {
-        await ConversationService.saveMessage({
+        await ConversationService.saveMessage(scopedClient, {
           tenantId,
           agentId: agent.id,
           sessionId: dbSession.id,
@@ -154,7 +161,7 @@ export class ChatService {
         : verifyRes.reason;
 
       if (dbSession) {
-        await ConversationService.saveMessage({
+        await ConversationService.saveMessage(scopedClient, {
           tenantId,
           agentId: agent.id,
           sessionId: dbSession.id,
@@ -190,7 +197,7 @@ export class ChatService {
           : `For your security, sensitive account or policy modifications require OTP verification. We have sent a ${challenge.otpLength}-digit OTP to your registered contact (Sandbox Code: ${challenge.sandboxOtpPreview}). Please reply with the code to proceed.`;
 
         if (dbSession) {
-          await ConversationService.saveMessage({
+          await ConversationService.saveMessage(scopedClient, {
             tenantId,
             agentId: agent.id,
             sessionId: dbSession.id,
@@ -212,45 +219,14 @@ export class ChatService {
     // 4. Perform Retrieval-Augmented Generation (RAG)
     const threshold = agent.RetrievalConfig?.similarityThreshold ?? 0.3;
     const kbId = agentId ? (agent?.knowledgeBaseId || null) : null;
-    const retrievalResult = await RetrievalService.search(tenantId, message, 5, threshold, 1000, kbId);
-
-    // Post-Retrieval Confidence Gate: Validate top chunk directly answers the query
-    if (retrievalResult.chunks && retrievalResult.chunks.length > 0 && !retrievalResult.fallbackTriggered) {
-      const topChunkText = retrievalResult.chunks[0].content;
-      const isConfident = await OrchestratorService.validateRagConfidence(message, topChunkText, tenantId, agent?.id || null);
-      if (!isConfident) {
-        console.log(`[ChatService] RAG confidence check rejected top chunk for query: "${message}"`);
-        const isUrdu = language === 'ur' || /[\u0600-\u06FF]/.test(message);
-        const refusal = isUrdu ? ScopeGuard.REFUSAL_TEXT : ScopeGuard.REFUSAL_TEXT_EN;
-
-        if (dbSession) {
-          await ConversationService.saveMessage({
-            tenantId,
-            agentId: agent.id,
-            sessionId: dbSession.id,
-            visitorId: dbSession.visitorId,
-            leadId,
-            interestedClientId,
-            sender: 'ai',
-            message: refusal
-          });
-        }
-
-        return {
-          reply: refusal,
-          sources: [],
-          fallbackTriggered: true,
-          topicLinks: []
-        };
-      }
-    }
+    const retrievalResult = await RetrievalService.search(tenantId, message, 5, threshold, 1000, kbId, scopedClient);
 
     let reply = '';
     let topicLinks: { title: string; url: string }[] = [];
 
     // 5. Handle Fallback vs Normal Completion
     if (retrievalResult.fallbackTriggered) {
-      const dbTopicLinks = await prisma.agentTopicLink.findMany({
+      const dbTopicLinks = await scopedClient.agentTopicLink.findMany({
         where: { tenantId, isActive: true },
         orderBy: { displayOrder: 'asc' },
         take: 5
@@ -259,7 +235,7 @@ export class ChatService {
       if (dbTopicLinks.length > 0) {
         topicLinks = dbTopicLinks.map((t: any) => ({ title: t.title, url: t.url }));
       } else {
-        const crawledPages = await prisma.crawledPage.findMany({
+        const crawledPages = await scopedClient.crawledPage.findMany({
           where: { tenantId, enabled: true },
           take: 5
         });
@@ -305,7 +281,8 @@ export class ChatService {
       tenantId,
       agentId: agent?.id,
       sessionId,
-      mode: 'chat'
+      mode: 'chat',
+      dbClient: scopedClient || undefined
     });
 
     const vSettings = (agent.voiceSettings as any) || {};
@@ -340,7 +317,7 @@ export class ChatService {
 
     // 6. Save AI Reply to DB
     if (dbSession) {
-      await ConversationService.saveMessage({
+      await ConversationService.saveMessage(scopedClient, {
         tenantId,
         agentId: agent.id,
         sessionId: dbSession.id,
@@ -366,9 +343,11 @@ export class ChatService {
    */
   static async generateSilentSuggestion(
     sessionId: number,
-    tenantId: string
+    tenantId: string,
+    dbClient?: ScopedPrismaClient | any
   ): Promise<{ suggestion: string; sources: any[] }> {
-    const sessionCtx = await ConversationService.getSessionContext(sessionId, tenantId);
+    const scopedClient = dbClient || createScopedPrismaClient({ tenantId, roleLevel: 'PUBLIC_WIDGET' });
+    const sessionCtx = await ConversationService.getSessionContext(scopedClient, sessionId, tenantId);
     const { dbSession, recentMessages, summary } = sessionCtx;
 
     const lastVisitorMsg =

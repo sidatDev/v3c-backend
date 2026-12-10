@@ -4,22 +4,25 @@ import * as fs from 'fs';
 import * as path from 'path';
 import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
+import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
 import { TenantConfigCache } from '../services/cache/TenantConfigCache';
 import { EscalationService } from '../services/escalation/EscalationService';
-import { DocumentProcessorService } from '../services/kb/DocumentProcessorService';
+import dashboardKbRoutes from './dashboard-kb';
 
 export const VALID_AGENT_TYPES = ['primary', 'sales', 'support', 'complaint', 'general'] as const;
 export type AgentType = typeof VALID_AGENT_TYPES[number];
 
-function getTenantId(req: FastifyRequest): string {
-  const headerVal = req.headers['x-tenant-id'];
-  const tenantId = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-  if (!tenantId || tenantId.trim() === '') {
-    console.warn('[DASHBOARD] x-tenant-id header missing; falling back to 8a123d29-99da-4db4-9141-8f6bb9b7233a');
-    return '8a123d29-99da-4db4-9141-8f6bb9b7233a';
+function getAuthorizedTenantId(req: FastifyRequest): string {
+  const user = req.user;
+  if (!user) {
+    throw new AppError('You are not logged in. Please log in to get access.', 401);
   }
-  return tenantId.trim();
+  const tenantId = user.activeTenantId || user.tenantId;
+  if (!tenantId) {
+    throw new AppError('Authorized tenant context missing.', 403);
+  }
+  return tenantId;
 }
 
 export default async function dashboardRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
@@ -119,8 +122,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   GET /api/dashboard/agents
   // @desc    List all agents belonging to the tenant
-  fastify.get('/agents', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.get('/agents', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const agents = await prisma.agent.findMany({
       where: { tenantId },
       orderBy: { createdAt: 'desc' }
@@ -133,8 +136,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   POST /api/dashboard/agents
   // @desc    Create a new tenant-specific agent
-  fastify.post('/agents', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.post('/agents', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const body = (request.body as any) || {};
     const { name, type, systemPrompt, isActive = true, isDefault = false, description, voice, language } = body;
 
@@ -218,8 +221,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   PATCH /api/dashboard/agents/:id
   // @desc    Update an existing agent
-  fastify.patch('/agents/:id', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.patch('/agents/:id', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const { id } = request.params as { id: string };
     const body = (request.body as any) || {};
 
@@ -319,8 +322,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   DELETE /api/dashboard/agents/:id
   // @desc    Soft-delete / deactivate an agent
-  fastify.delete('/agents/:id', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.delete('/agents/:id', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const { id } = request.params as { id: string };
 
     const existingAgent = await prisma.agent.findUnique({
@@ -359,8 +362,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   GET /api/dashboard/escalations
   // @desc    List all escalation tickets for the tenant
-  fastify.get('/escalations', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.get('/escalations', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const escalations = await EscalationService.getEscalations(tenantId);
     return {
       status: 'success',
@@ -370,8 +373,8 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
 
   // @route   PATCH /api/dashboard/escalations/:id
   // @desc    Update an escalation ticket status and notes
-  fastify.patch('/escalations/:id', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
+  fastify.patch('/escalations/:id', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
     const { id } = request.params as { id: string };
     const body = (request.body as any) || {};
     const { status, notes } = body;
@@ -393,367 +396,13 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
     });
   });
 
-  // @route   GET /api/dashboard/knowledge-bases
-  // @desc    List all knowledge bases for the tenant
-  fastify.get('/knowledge-bases', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const kbs = await prisma.knowledgeBase.findMany({
-      where: { tenantId },
-      include: {
-        _count: {
-          select: { documents: true, agents: true }
-        }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
-    return {
-      status: 'success',
-      data: kbs
-    };
-  });
-
-  // @route   POST /api/dashboard/knowledge-bases
-  // @desc    Create a new knowledge base for the tenant
-  fastify.post('/knowledge-bases', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const body = (request.body as any) || {};
-    const { name, description } = body;
-
-    if (!name || typeof name !== 'string' || name.trim() === '') {
-      return reply.status(400).send({
-        status: 'error',
-        message: 'Name is required'
-      });
-    }
-
-    const newKb = await prisma.knowledgeBase.create({
-      data: {
-        id: randomUUID(),
-        name: name.trim(),
-        description: description ? String(description).trim() : null,
-        tenantId,
-        updatedAt: new Date()
-      }
-    });
-
-    return reply.status(201).send({
-      status: 'success',
-      data: newKb
-    });
-  });
-
-  // @route   PATCH /api/dashboard/knowledge-bases/:id
-  // @desc    Update a knowledge base
-  fastify.patch('/knowledge-bases/:id', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { id } = request.params as { id: string };
-    const body = (request.body as any) || {};
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot modify a Knowledge base belonging to another tenant'
-      });
-    }
-
-    const updateData: any = { updatedAt: new Date() };
-    if (body.name !== undefined) updateData.name = String(body.name).trim();
-    if (body.description !== undefined) updateData.description = body.description ? String(body.description).trim() : null;
-
-    const updatedKb = await prisma.knowledgeBase.update({
-      where: { id },
-      data: updateData
-    });
-
-    return reply.status(200).send({
-      status: 'success',
-      data: updatedKb
-    });
-  });
-
-  // @route   DELETE /api/dashboard/knowledge-bases/:id
-  // @desc    Delete a knowledge base
-  fastify.delete('/knowledge-bases/:id', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { id } = request.params as { id: string };
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot delete a Knowledge base belonging to another tenant'
-      });
-    }
-
-    await prisma.knowledgeBase.delete({
-      where: { id }
-    });
-
-    return reply.status(200).send({
-      status: 'success',
-      message: 'Knowledge base deleted'
-    });
-  });
-
-  // @route   POST /api/dashboard/knowledge-bases/:kbId/documents
-  // @desc    Add a content source document to a knowledge base
-  fastify.post('/knowledge-bases/:kbId/documents', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { kbId } = request.params as { kbId: string };
-    const body = (request.body as any) || {};
-    const { type = 'url', source } = body;
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id: kbId }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot add documents to a Knowledge base belonging to another tenant'
-      });
-    }
-
-    if (!source || typeof source !== 'string' || source.trim() === '') {
-      return reply.status(400).send({
-        status: 'error',
-        message: 'Source content/URL is required'
-      });
-    }
-
-    const VALID_DOC_TYPES = ['url', 'text', 'txt', 'pdf'] as const;
-    if (!VALID_DOC_TYPES.includes(type)) {
-      return reply.status(400).send({
-        status: 'error',
-        message: `Invalid document type. Must be one of: ${VALID_DOC_TYPES.join(', ')}`
-      });
-    }
-
-    const document = await prisma.document.create({
-      data: {
-        id: randomUUID(),
-        kbId,
-        type,
-        source: source.trim(),
-        status: 'pending',
-        createdAt: new Date()
-      }
-    });
-
-    return reply.status(201).send({
-      status: 'success',
-      data: document
-    });
-  });
-
-  // @route   POST /api/dashboard/knowledge-bases/:kbId/documents/upload
-  // @desc    Upload a Base64-encoded file (txt or pdf) to a knowledge base
-  fastify.post('/knowledge-bases/:kbId/documents/upload', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { kbId } = request.params as { kbId: string };
-    const body = (request.body as any) || {};
-    const { filename, type, content } = body;
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id: kbId }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot upload documents to a Knowledge base belonging to another tenant'
-      });
-    }
-
-    if (!filename || typeof filename !== 'string' || filename.trim() === '') {
-      return reply.status(400).send({
-        status: 'error',
-        message: 'filename is required'
-      });
-    }
-
-    const VALID_UPLOAD_TYPES = ['txt', 'pdf'] as const;
-    if (!type || !VALID_UPLOAD_TYPES.includes(type)) {
-      return reply.status(400).send({
-        status: 'error',
-        message: `Invalid file type. Must be one of: ${VALID_UPLOAD_TYPES.join(', ')}`
-      });
-    }
-
-    if (!content || typeof content !== 'string' || content.trim() === '') {
-      return reply.status(400).send({
-        status: 'error',
-        message: 'content (base64 encoded file content) is required'
-      });
-    }
-
-    const uploadsDir = path.resolve(__dirname, '../../uploads');
-    await fs.promises.mkdir(uploadsDir, { recursive: true });
-
-    const safeFilename = path.basename(filename.trim());
-    const storedFileName = `${tenantId}_${kbId}_${safeFilename}`;
-    const absoluteFilePath = path.join(uploadsDir, storedFileName);
-
-    const base64Data = content.includes(';base64,') ? content.split(';base64,').pop()! : content.trim();
-    const fileBuffer = Buffer.from(base64Data, 'base64');
-    await fs.promises.writeFile(absoluteFilePath, fileBuffer);
-
-    const document = await prisma.document.create({
-      data: {
-        id: randomUUID(),
-        kbId,
-        type,
-        source: absoluteFilePath,
-        status: 'pending',
-        createdAt: new Date()
-      }
-    });
-
-    return reply.status(200).send({
-      status: 'success',
-      documentId: document.id,
-      message: 'File uploaded successfully'
-    });
-  });
-
-  // @route   GET /api/dashboard/knowledge-bases/:kbId/documents
-  // @desc    List all documents for a knowledge base
-  fastify.get('/knowledge-bases/:kbId/documents', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { kbId } = request.params as { kbId: string };
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id: kbId }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot view documents for a Knowledge base belonging to another tenant'
-      });
-    }
-
-    const documents = await prisma.document.findMany({
-      where: { kbId },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    return reply.status(200).send({
-      status: 'success',
-      data: documents
-    });
-  });
-
-  // @route   POST /api/dashboard/knowledge-bases/:kbId/documents/:documentId/process
-  // @desc    Trigger processing of a document (chunking, embedding, saving)
-  fastify.post('/knowledge-bases/:kbId/documents/:documentId/process', async (request: FastifyRequest, reply: FastifyReply) => {
-    const tenantId = getTenantId(request);
-    const { kbId, documentId } = request.params as { kbId: string; documentId: string };
-
-    const existingKb = await prisma.knowledgeBase.findUnique({
-      where: { id: kbId }
-    });
-
-    if (!existingKb) {
-      return reply.status(404).send({
-        status: 'error',
-        message: 'Knowledge base not found'
-      });
-    }
-
-    if (existingKb.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Cannot process documents for a Knowledge base belonging to another tenant'
-      });
-    }
-
-    try {
-      await DocumentProcessorService.processDocument(documentId, tenantId);
-      const updatedDoc = await prisma.document.findUnique({
-        where: { id: documentId }
-      });
-
-      if (updatedDoc?.status === 'failed' && updatedDoc?.type === 'pdf') {
-        return reply.status(200).send({
-          status: 'failed',
-          documentStatus: 'failed',
-          message: 'No text extracted from PDF',
-          note: 'No text extracted from PDF'
-        });
-      }
-
-      return reply.status(200).send({
-        status: 'success',
-        documentStatus: updatedDoc?.status || 'ready',
-        message: 'Document processing initiated'
-      });
-    } catch (err: any) {
-      const statusCode = err.statusCode || (err.message?.includes('Forbidden') ? 403 : 500);
-      return reply.status(statusCode).send({
-        status: 'error',
-        message: err.message || 'Internal server error while processing document'
-      });
-    }
-  });
+  // Modular Knowledge Base & Document management routes under /api/dashboard
+  await fastify.register(dashboardKbRoutes);
 
   // @route   GET /api/dashboard/usage
   // @desc    Get monthly LLM token usage breakdown per model and agent for the tenant
-  fastify.get('/usage', async (request: FastifyRequest, reply: FastifyReply) => {
-    const headerVal = request.headers['x-tenant-id'];
-    const rawHeaderTenantId = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-    const tenantId = rawHeaderTenantId && rawHeaderTenantId.trim() !== ''
-      ? rawHeaderTenantId.trim()
-      : getTenantId(request);
-
-    if (request.user?.tenantId && request.user.tenantId !== tenantId) {
-      return reply.status(403).send({
-        status: 'error',
-        message: 'Forbidden: Tenant mismatch'
-      });
-    }
+  fastify.get('/usage', { preHandler: protect }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const tenantId = getAuthorizedTenantId(request);
 
     const existingTenant = await prisma.tenant.findUnique({
       where: { id: tenantId }

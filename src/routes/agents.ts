@@ -484,7 +484,7 @@ export default async function agentsRoutes(fastify: FastifyInstance, options: Fa
   });
 
   // @route   POST /api/agents/:id/voice-library/preview
-  // @desc    Generate 15-second standardized sample preview with custom brand name injection & pace control
+  // @desc    Generate 15-second standardized sample preview via real OpenAI TTS (gpt-4o-mini-tts)
   fastify.post('/:id/voice-library/preview', { preHandler: protect }, async (request, reply) => {
     const tenantId = effectiveTenantId(request.user);
     if (!tenantId) throw new AppError('Tenant required', 400);
@@ -495,17 +495,54 @@ export default async function agentsRoutes(fastify: FastifyInstance, options: Fa
       brandName?: string;
     };
 
-    const preview = VoicePersonaLibraryService.generateSamplePreview({
+    const preview = await VoicePersonaLibraryService.generateSamplePreview(tenantId, {
       voiceId: body.voiceId || 'shimmer',
       language: body.language || 'English',
       pace: body.pace || 'normal',
       brandName: body.brandName || 'IGI Insurance'
     });
 
+    const { audioBuffer, ...jsonPreview } = preview;
+
+    reply.header('X-TTS-Provider', preview.provider);
+    reply.header('X-TTS-Model', preview.model);
+    reply.header('X-TTS-Voice', preview.providerVoice);
+    reply.header('X-TTS-Key-Source', preview.keySource);
+    reply.header('X-Audio-SHA256', preview.audioSha256);
+
     return {
       status: 'success',
-      data: preview
+      data: jsonPreview
     };
+  });
+
+  // @route   GET /api/agents/:id/voice-library/preview-audio
+  // @desc    Stream raw binary audio/mpeg from OpenAI TTS for the selected persona, language, pace & brand
+  fastify.get('/:id/voice-library/preview-audio', { preHandler: protect }, async (request, reply) => {
+    const tenantId = effectiveTenantId(request.user);
+    if (!tenantId) throw new AppError('Tenant required', 400);
+    const query = (request.query || {}) as {
+      voiceId?: string;
+      language?: string;
+      pace?: 'slow' | 'normal' | 'fast';
+      brandName?: string;
+    };
+
+    const preview = await VoicePersonaLibraryService.generateSamplePreview(tenantId, {
+      voiceId: query.voiceId || 'shimmer',
+      language: query.language || 'English',
+      pace: query.pace || 'normal',
+      brandName: query.brandName || 'IGI Insurance'
+    });
+
+    reply.type(preview.contentType);
+    reply.header('X-TTS-Provider', preview.provider);
+    reply.header('X-TTS-Model', preview.model);
+    reply.header('X-TTS-Voice', preview.providerVoice);
+    reply.header('X-TTS-Key-Source', preview.keySource);
+    reply.header('X-Audio-SHA256', preview.audioSha256);
+    reply.header('X-Audio-Bytes', String(preview.byteLength));
+    return reply.send(preview.audioBuffer);
   });
 
   // @route   POST /api/agents/:id/voice-library/resolve-session

@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import { randomUUID } from 'crypto';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'v3c-super-secret-jwt-key-2026';
 
@@ -18,7 +19,7 @@ export interface TokenPayload {
 
 export const signToken = (payload: TokenPayload, rememberMe: boolean = false): string => {
   const expiresIn = rememberMe ? '24h' : '1h'; // Short-lived access token
-  return jwt.sign(payload, JWT_SECRET, { expiresIn });
+  return jwt.sign(payload, JWT_SECRET, { expiresIn, jwtid: randomUUID() });
 };
 
 export const verifyToken = (token: string): TokenPayload => {

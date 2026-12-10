@@ -1,6 +1,7 @@
 import { RetrievalService, RetrievalResult } from '../ai/RetrievalService';
 import { StructuredLogger } from '../logger/StructuredLogger';
-import prisma from '../../lib/prisma';
+import { ScopedPrismaClient, BillingDbContext, createScopedPrismaClient } from '../../lib/prismaScoped';
+import { AppError } from '../../middleware/error';
 
 export interface ToolDefinition {
   type: 'function';
@@ -48,9 +49,24 @@ export const KNOWLEDGE_TOOLS: ToolDefinition[] = [
 
 export class KnowledgeTools {
   /**
-   * Execute a tool call by name
+   * Execute a tool call by name with verified RLS database context
    */
-  static async executeTool(name: string, args: any, tenantId: string): Promise<{ resultText: string; sources: any[] }> {
+  static async executeTool(
+    name: string,
+    args: any,
+    tenantId: string,
+    db?: ScopedPrismaClient | BillingDbContext | any
+  ): Promise<{ resultText: string; sources: any[] }> {
+    if (!tenantId || typeof tenantId !== 'string' || !tenantId.trim()) {
+      throw new AppError('Tenant context is required for KnowledgeTools', 400);
+    }
+
+    const scopedDb = db || createScopedPrismaClient({ tenantId, roleLevel: 'PUBLIC_WIDGET' });
+    const clientTenantId = scopedDb.tenantId || scopedDb.rlsContext?.tenantId;
+    if (clientTenantId && clientTenantId !== tenantId) {
+      throw new AppError('Cross-tenant database access denied in KnowledgeTools', 403);
+    }
+
     const startTime = Date.now();
 
     if (name === 'searchKnowledge' || name === 'retrievePolicies') {
@@ -59,13 +75,13 @@ export class KnowledgeTools {
         return { resultText: `No query provided for ${name}.`, sources: [] };
       }
 
-      const agent = await prisma.agent.findFirst({
+      const agent = await scopedDb.agent.findFirst({
         where: { tenantId, isActive: true },
         orderBy: { updatedAt: 'desc' },
         include: { RetrievalConfig: true }
       });
       const threshold = agent?.RetrievalConfig?.similarityThreshold ?? 0.3;
-      const retrieval: RetrievalResult = await RetrievalService.search(tenantId, query, 5, threshold);
+      const retrieval: RetrievalResult = await RetrievalService.search(tenantId, query, 5, threshold, 1000, null, scopedDb);
       const latencyMs = Date.now() - startTime;
 
       console.log(`\n======================================`);
@@ -93,7 +109,7 @@ export class KnowledgeTools {
 
       if (retrieval.fallbackTriggered) {
         // Construct fallback refusal instructions
-        const dbTopicLinks = await prisma.agentTopicLink.findMany({
+        const dbTopicLinks = await scopedDb.agentTopicLink.findMany({
           where: { tenantId, isActive: true },
           orderBy: { displayOrder: 'asc' },
           take: 5
@@ -102,7 +118,7 @@ export class KnowledgeTools {
         if (dbTopicLinks.length > 0) {
           linksText = dbTopicLinks.map((t: any) => t.title).join(', ');
         } else {
-          const crawledPages = await prisma.crawledPage.findMany({
+          const crawledPages = await scopedDb.crawledPage.findMany({
             where: { tenantId, enabled: true },
             take: 5
           });

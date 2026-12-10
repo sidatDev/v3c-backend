@@ -37,10 +37,15 @@ export const logAudit = async (
       }
     }
 
+    const tenantId = (changeDiff && typeof changeDiff === 'object' && 'tenantId' in changeDiff && typeof (changeDiff as any).tenantId === 'string')
+      ? (changeDiff as any).tenantId
+      : null;
+
     await prisma.auditLog.create({
       data: {
         id: randomUUID(),
         userId: parsedUserId,
+        tenantId,
         action,
         entity,
         resourceType: entity,

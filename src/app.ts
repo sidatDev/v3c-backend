@@ -38,10 +38,14 @@ const app = Fastify({
 const allowedOrigins: (string | RegExp)[] = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
+  'http://localhost:3001',
+  'http://127.0.0.1:3001',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:3002',
   'http://172.27.144.1:3002',
+  'http://localhost:3009',
+  'http://127.0.0.1:3009',
   /\.vercel\.app$/,
   /\.sidattech\.com$/
 ];

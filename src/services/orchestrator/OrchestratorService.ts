@@ -10,6 +10,7 @@ import { IntentClassifier, Intent } from './IntentClassifier';
 import { EscalationService } from '../escalation/EscalationService';
 import { MeteringService } from '../billing/MeteringService';
 import { ByokRouterService } from '../ai/ByokRouterService';
+import { ScopedPrismaClient } from '../../lib/prismaScoped';
 import prisma from '../../lib/prisma';
 
 export interface DecisionResult {
@@ -27,7 +28,7 @@ export interface JevCheckResult {
  * Implements a strict 2000ms AbortController timeout with automatic fallback
  * to ScopeGuard.isBusinessRelated(content) upon any error, timeout, or missing key.
  */
-export async function checkWithJev(content: string, tenantId?: string): Promise<JevCheckResult> {
+export async function checkWithJev(content: string, tenantId?: string, db?: ScopedPrismaClient): Promise<JevCheckResult> {
   const { apiKey } = await ByokRouterService.getOpenRouterKey(tenantId);
   if (!apiKey || apiKey.trim() === '' || apiKey.includes('your-openrouter-api-key')) {
     console.warn('[ORCHESTRATOR] jev_failed_fallback: OPENROUTER_API_KEY is not configured');
@@ -104,7 +105,7 @@ export async function checkWithJev(content: string, tenantId?: string): Promise<
     if (tenantId) {
       const promptTokens = data?.usage?.prompt_tokens ?? 100;
       const completionTokens = data?.usage?.completion_tokens ?? 10;
-      await MeteringService.recordUsage(tenantId, null, 'jev-latest', promptTokens, completionTokens);
+      await MeteringService.recordUsage(tenantId, null, 'jev-latest', promptTokens, completionTokens, db);
     }
 
     return {
@@ -160,7 +161,8 @@ export async function validateRagConfidence(
   query: string,
   topChunkText: string,
   tenantId?: string,
-  agentId?: string | null
+  agentId?: string | null,
+  db?: ScopedPrismaClient
 ): Promise<boolean> {
   const { apiKey } = await ByokRouterService.getOpenRouterKey(tenantId);
   if (!apiKey || apiKey.trim() === '' || apiKey.includes('your-openrouter-api-key')) {
@@ -242,7 +244,7 @@ export async function validateRagConfidence(
     if (tenantId) {
       const promptTokens = data?.usage?.prompt_tokens ?? 100;
       const completionTokens = data?.usage?.completion_tokens ?? 10;
-      await MeteringService.recordUsage(tenantId, agentId || null, 'jev-latest', promptTokens, completionTokens);
+      await MeteringService.recordUsage(tenantId, agentId || null, 'jev-latest', promptTokens, completionTokens, db);
     }
 
     return isConfident;

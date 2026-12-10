@@ -1,6 +1,7 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { verifyToken, TokenPayload } from '../utils/jwt';
-import prisma from '../lib/prisma';
+import { prismaAuth, prismaApp } from '../lib/prisma';
+import { createScopedPrismaClient } from '../lib/prismaScoped';
 import { AppError } from './error';
 
 export const protect = async (request: FastifyRequest, reply: FastifyReply) => {
@@ -26,69 +27,107 @@ export const protect = async (request: FastifyRequest, reply: FastifyReply) => {
   }
 
   // 3. Verify session exists and is active in database
-  const session = await prisma.userSession.findUnique({
+  const session = await prismaAuth.userSession.findUnique({
     where: { token },
     include: {
       User: {
         include: {
           Tenant: true,
           UserRole: {
-            include: { Role: true }
+            include: {
+              Role: {
+                include: {
+                  RolePermission: {
+                    include: { Permission: true }
+                  }
+                }
+              }
+            }
           }
         }
       }
     }
   });
 
-  if (!session || !session.isActive || session.expiresAt < new Date()) {
-    // Invalidate session if expired but database didn't clean it up yet
+  if (!session || !session.isActive || session.expiresAt < new Date() || session.User?.status !== 'active') {
+    // Invalidate session if expired or account inactive
     if (session && session.isActive) {
-      await prisma.userSession.update({
+      await prismaAuth.userSession.update({
         where: { token },
         data: { isActive: false }
       });
     }
-    throw new AppError('Session is invalid or has expired. Please log in again.', 401);
+    throw new AppError('Session is invalid or account is inactive. Please log in again.', 401);
   }
 
-  // 4. Backward compatibility: ensure hierarchy fields are attached to user context
-  if (!decoded.roleLevel) {
-    const userRoles = session.User?.UserRole || [];
-    let resolvedLevel: string = 'L4_AGENT';
-    if (userRoles.some(ur => ur.Role.name === 'super_admin' || ur.Role.level === 'L0_PLATFORM')) {
-      resolvedLevel = 'L0_PLATFORM';
-    } else if (userRoles.some(ur => ur.Role.level === 'L1_GROUP')) {
-      resolvedLevel = 'L1_GROUP';
-    } else if (userRoles.some(ur => ur.Role.name === 'manager' || ur.Role.level === 'L2_COMPANY')) {
-      resolvedLevel = 'L2_COMPANY';
-    } else if (userRoles.some(ur => ur.Role.level === 'L3_DEPARTMENT')) {
-      resolvedLevel = 'L3_DEPARTMENT';
-    } else if (userRoles.length > 0) {
-      resolvedLevel = userRoles[0].Role.level || 'L4_AGENT';
+  // 4. Dynamic Role & Permission Resolution (enforces immediate role demotion & permission updates)
+  const userRoles = session.User?.UserRole || [];
+  let resolvedLevel: string = 'L4_AGENT';
+  let resolvedRoleName: string = session.User?.role || 'member';
+  const resolvedPermissions = new Set<string>();
+
+  if (userRoles.some(ur => ur.Role.name === 'super_admin' || ur.Role.level === 'L0_PLATFORM') || session.User?.role === 'super_admin') {
+    resolvedLevel = 'L0_PLATFORM';
+    resolvedRoleName = 'super_admin';
+    resolvedPermissions.add('all');
+  } else if (userRoles.some(ur => ur.Role.level === 'L1_GROUP')) {
+    resolvedLevel = 'L1_GROUP';
+    resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L1_GROUP')?.Role.name || 'group_manager';
+  } else if (userRoles.some(ur => ur.Role.level === 'L2_COMPANY')) {
+    resolvedLevel = 'L2_COMPANY';
+    resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L2_COMPANY')?.Role.name || 'manager';
+  } else if (userRoles.some(ur => ur.Role.level === 'L3_DEPARTMENT')) {
+    resolvedLevel = 'L3_DEPARTMENT';
+    resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L3_DEPARTMENT')?.Role.name || 'dept_manager';
+  } else if (userRoles.some(ur => ur.Role.level === 'L4_AGENT')) {
+    resolvedLevel = 'L4_AGENT';
+    resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L4_AGENT')?.Role.name || 'member';
+  } else if (session.User?.role === 'manager') {
+    resolvedLevel = 'L2_COMPANY';
+    resolvedRoleName = 'manager';
+  } else if (userRoles.length > 0) {
+    resolvedLevel = userRoles[0].Role.level || 'L4_AGENT';
+    resolvedRoleName = userRoles[0].Role.name || 'member';
+  }
+
+  // Populate active permissions from RolePermission database records
+  for (const ur of userRoles) {
+    if (ur.Role && (ur.Role as any).RolePermission) {
+      for (const rp of (ur.Role as any).RolePermission) {
+        if (rp.Permission) {
+          resolvedPermissions.add(`${rp.Permission.resource}:${rp.Permission.action}`);
+        }
+      }
     }
-    decoded.roleLevel = resolvedLevel;
   }
 
-  if (decoded.groupId === undefined) {
-    decoded.groupId = session.User?.Tenant?.groupId || null;
+  // Always enforce live database roles and permissions on user context
+  decoded.role = resolvedRoleName;
+  decoded.roleLevel = resolvedLevel;
+  if (resolvedPermissions.size > 0) {
+    decoded.permissions = Array.from(resolvedPermissions);
+  } else if (resolvedLevel === 'L0_PLATFORM') {
+    decoded.permissions = ['all'];
   }
-  if (decoded.departmentId === undefined) {
-    decoded.departmentId = session.User?.departmentId || null;
-  }
-  if (decoded.id === undefined) {
-    decoded.id = decoded.userId;
-  }
-  if (!decoded.email && session.User?.email) {
+
+  // CRITICAL SECURITY HARDENING: Never trust stale or tampered JWT claims.
+  // Authoritative identity and tenancy context is derived strictly from verified database records.
+  decoded.tenantId = session.User?.tenantId || null;
+  decoded.groupId = session.User?.Tenant?.groupId || null;
+  decoded.departmentId = session.User?.departmentId || null;
+  decoded.userId = session.User?.id || decoded.userId;
+  decoded.id = session.User?.id || decoded.userId;
+  if (session.User?.email) {
     decoded.email = session.User.email;
   }
-  if (!decoded.name && session.User?.name) {
+  if (session.User?.name) {
     decoded.name = session.User.name;
   }
 
   // 5. Update session last activity (throttled to once every 2 minutes to prevent connection exhaustion)
   const now = new Date();
   if (!session.lastActivity || (now.getTime() - new Date(session.lastActivity).getTime() > 2 * 60 * 1000)) {
-    prisma.userSession.update({
+    prismaAuth.userSession.update({
       where: { token },
       data: { lastActivity: now }
     }).catch((err) => {
@@ -97,30 +136,54 @@ export const protect = async (request: FastifyRequest, reply: FastifyReply) => {
     });
   }
 
-  // 6. Support Group-level (L1) and Platform-level (L0) tenant switching via x-tenant-id header
-  const requestedTenantId = request.headers['x-tenant-id'] as string | undefined;
-  if (requestedTenantId && (decoded.roleLevel === 'L1_GROUP' || decoded.roleLevel === 'L0_PLATFORM')) {
-    if (decoded.roleLevel === 'L1_GROUP' && decoded.groupId) {
-      const validGroupTenant = await prisma.tenant.findFirst({
-        where: { id: requestedTenantId, groupId: decoded.groupId },
-        select: { id: true }
-      });
-      if (validGroupTenant) {
-        decoded.activeTenantId = requestedTenantId;
-      }
-    } else if (decoded.roleLevel === 'L0_PLATFORM') {
-      const validTenant = await prisma.tenant.findFirst({
+  // 6. Support Group-level (L1) and Platform-level (L0) tenant switching via x-tenant-id header, and prevent spoofing
+  const rawRequestedTenant = request.headers['x-tenant-id'];
+  const requestedTenantId = (Array.isArray(rawRequestedTenant) ? rawRequestedTenant[0] : rawRequestedTenant)?.trim();
+
+  if (requestedTenantId) {
+    if (decoded.roleLevel === 'L0_PLATFORM') {
+      const validTenant = await prismaAuth.tenant.findFirst({
         where: { id: requestedTenantId },
         select: { id: true }
       });
-      if (validTenant) {
-        decoded.activeTenantId = requestedTenantId;
+      if (!validTenant) {
+        throw new AppError('Target tenant not found.', 404);
       }
+      decoded.activeTenantId = requestedTenantId;
+    } else if (decoded.roleLevel === 'L1_GROUP') {
+      if (!decoded.groupId) {
+        throw new AppError('Cross-tenant access denied: User group context is missing.', 403);
+      }
+      const validGroupTenant = await prismaAuth.tenant.findFirst({
+        where: { id: requestedTenantId, groupId: decoded.groupId },
+        select: { id: true }
+      });
+      if (!validGroupTenant) {
+        throw new AppError('Cross-tenant access denied: Target tenant does not belong to your group.', 403);
+      }
+      decoded.activeTenantId = requestedTenantId;
+    } else {
+      // L2_COMPANY, L3_DEPARTMENT, L4_AGENT: strictly restricted to their own tenant
+      if (!decoded.tenantId || requestedTenantId !== decoded.tenantId) {
+        throw new AppError('Cross-tenant access denied: You do not have permission to access another tenant.', 403);
+      }
+      decoded.activeTenantId = decoded.tenantId;
     }
+  } else {
+    decoded.activeTenantId = decoded.tenantId || null;
   }
 
   // 7. Grant access to protected route and attach user context
   request.user = decoded;
+
+  // 8. Attach Scoped Prisma Client (backed by v3c_app and signed HMAC context)
+  request.prisma = createScopedPrismaClient({
+    tenantId: decoded.activeTenantId || decoded.tenantId,
+    roleLevel: decoded.roleLevel,
+    groupId: decoded.groupId,
+    departmentId: decoded.departmentId,
+    userId: decoded.id || decoded.userId
+  }, prismaApp);
 };
 
 /**
@@ -131,7 +194,7 @@ export const protectStrict = async (request: FastifyRequest, reply: FastifyReply
   await protect(request, reply);
 
   if (request.user && request.user.userId) {
-    const activeTokensCount = await prisma.refreshToken.count({
+    const activeTokensCount = await prismaAuth.refreshToken.count({
       where: {
         userId: request.user.userId,
         revoked: false,
