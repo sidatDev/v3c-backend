@@ -2,6 +2,9 @@ import Redis, { RedisOptions } from 'ioredis';
 
 let redisInstance: Redis | null = null;
 
+export const isRedisEnabled = (): boolean =>
+  process.env.REDIS_ENABLE?.toLowerCase() === 'true';
+
 export const getRedisOptions = (): RedisOptions => {
   return {
     lazyConnect: true,
@@ -20,7 +23,15 @@ export const getRedisOptions = (): RedisOptions => {
  */
 export const getRedisClient = (): Redis => {
   if (!redisInstance) {
-    const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
+    if (!isRedisEnabled()) {
+      throw new Error('[REDIS] Redis is disabled. Set REDIS_ENABLE=true to enable it.');
+    }
+
+    const redisUrl = process.env.REDIS_URL;
+    if (!redisUrl) {
+      throw new Error('[REDIS] REDIS_URL must be set when Redis is enabled.');
+    }
+
     redisInstance = new Redis(redisUrl, getRedisOptions());
 
     redisInstance.on('connect', () => {

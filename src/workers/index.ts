@@ -1,6 +1,6 @@
 import prisma from '../lib/prisma';
 import { Worker, Job } from 'bullmq';
-import { getRedisClient } from '../lib/redis';
+import { getRedisClient, isRedisEnabled } from '../lib/redis';
 
 /**
  * Standard queue names corresponding to domain events
@@ -117,6 +117,11 @@ export const placeholderProcessor = async (job: Job): Promise<{ success: boolean
  * Bootstrap and start all queue workers
  */
 export const startWorkers = async (): Promise<void> => {
+  if (!isRedisEnabled()) {
+    console.log('[WORKER] Redis is disabled; background workers were not started.');
+    return;
+  }
+
   if (workers.size > 0) {
     console.log('[WORKER] Workers are already running.');
     return;
