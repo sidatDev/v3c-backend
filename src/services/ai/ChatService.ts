@@ -218,7 +218,7 @@ export class ChatService {
 
     // 4. Perform Retrieval-Augmented Generation (RAG)
     const threshold = agent.RetrievalConfig?.similarityThreshold ?? 0.3;
-    const kbId = agentId ? (agent?.knowledgeBaseId || null) : null;
+    const kbId = agent?.knowledgeBaseId || null;
     const retrievalResult = await RetrievalService.search(tenantId, message, 5, threshold, 1000, kbId, scopedClient);
 
     let reply = '';

@@ -1,4 +1,5 @@
 import prisma from '../../lib/prisma';
+import { AppError } from '../../middleware/error';
 
 export interface TenantConfig {
   agent: any;
@@ -50,7 +51,11 @@ export class TenantConfigCache {
     let agent = null;
     if (agentId) {
       agent = await prisma.agent.findFirst({
-        where: { id: agentId },
+        where: {
+          id: agentId,
+          isActive: true,
+          ...(tenantId ? { tenantId } : {}),
+        },
         include: { RetrievalConfig: true }
       });
       if (agent && !tenantId) {
@@ -63,31 +68,11 @@ export class TenantConfigCache {
         where: { tenantId, isActive: true },
         orderBy: { updatedAt: 'desc' },
         include: { RetrievalConfig: true }
-      }) || await prisma.agent.findFirst({
-        where: { tenantId },
-        orderBy: { updatedAt: 'desc' },
-        include: { RetrievalConfig: true }
       });
-    }
-
-    // Fallback agent lookup if missing
-    if (!agent) {
-      agent = await prisma.agent.findFirst({
-        where: { name: { contains: 'V3C' }, isActive: true },
-        orderBy: { updatedAt: 'desc' },
-        include: { RetrievalConfig: true }
-      }) || await prisma.agent.findFirst({
-        where: { isActive: true },
-        orderBy: { updatedAt: 'desc' },
-        include: { RetrievalConfig: true }
-      });
-      if (agent) {
-        tenantId = agent.tenantId;
-      }
     }
 
     if (!tenantId || !agent) {
-      throw new Error('Invalid public key or agent ID. No default agent configured.');
+      throw new AppError('Invalid tenant or no active agent configured for this tenant.', 404);
     }
 
     const widgetConfig = await prisma.widgetConfig.findFirst({

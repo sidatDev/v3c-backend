@@ -270,7 +270,7 @@ export class RealtimeSessionManager {
 
     // Configurable voice parameters with fallback to enterprise production defaults
     const vSettings = (agent.voiceSettings as any) || {};
-    const voiceResponseDelayMs = typeof vSettings.voiceResponseDelayMs === 'number' ? vSettings.voiceResponseDelayMs : 600;
+    const voiceResponseDelayMs = typeof vSettings.voiceResponseDelayMs === 'number' ? vSettings.voiceResponseDelayMs : 0;
     const minTranscriptLength = typeof vSettings.minTranscriptLength === 'number' ? vSettings.minTranscriptLength : 3;
     const minWordCount = typeof vSettings.minWordCount === 'number' ? vSettings.minWordCount : 2;
 
@@ -318,6 +318,8 @@ export class RealtimeSessionManager {
               turn_detection: {
                 type: 'server_vad',
                 create_response: false,
+                silence_duration_ms: 450,
+                prefix_padding_ms: 200,
               },
             },
             output: {
@@ -597,9 +599,9 @@ export class RealtimeSessionManager {
           return;
         }
 
-        // Save visitor turn to DB
+        // Save visitor turn to DB asynchronously (non-blocking so RAG starts immediately)
         if (this.sessionIdNum) {
-          await ConversationService.saveMessage(this.dbClient, {
+          ConversationService.saveMessage(this.dbClient, {
             tenantId: this.tenantConfig.tenantId,
             agentId: this.tenantConfig.agent.id,
             sessionId: this.sessionIdNum,
@@ -608,6 +610,10 @@ export class RealtimeSessionManager {
             interestedClientId: this.interestedClientId,
             sender: 'visitor',
             message: userSpeech,
+          }).catch((saveErr: any) => {
+            StructuredLogger.warn('[RealtimeSessionManager] Non-blocking saveMessage failed', {
+              error: saveErr?.message || saveErr,
+            });
           });
         }
 
@@ -671,9 +677,9 @@ export class RealtimeSessionManager {
           retrieval = await RetrievalService.search(
             this.tenantConfig.tenantId,
             searchQuery,
-            4,
+            2,
             threshold,
-            1000,
+            350,
             this.tenantConfig.agent?.knowledgeBaseId || null,
             db
           );

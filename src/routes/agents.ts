@@ -5,6 +5,7 @@ import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { TenantConfigCache } from '../services/cache/TenantConfigCache';
 import { applyTenantScope, effectiveTenantId } from '../utils/tenantScope';
+import { validateKnowledgeBaseOwnership, resolveAgentKnowledgeBaseIdOnCreate } from '../utils/kbValidation';
 import { VoicePersonaLibraryService } from '../services/voice/VoicePersonaLibraryService';
 
 export default async function agentsRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
@@ -88,6 +89,8 @@ export default async function agentsRoutes(fastify: FastifyInstance, options: Fa
       });
     }
 
+    const validatedKbId = await resolveAgentKnowledgeBaseIdOnCreate(body.knowledgeBaseId, tenantId);
+
     const agent = await prisma.agent.create({
       data: {
         id: agentId,
@@ -96,7 +99,7 @@ export default async function agentsRoutes(fastify: FastifyInstance, options: Fa
         description: body.description || null,
         type: body.type || 'general',
         isDefault: Boolean(body.isDefault),
-        knowledgeBaseId: body.knowledgeBaseId || null,
+        knowledgeBaseId: validatedKbId,
         voice: body.voice || 'alloy',
         language: body.language || 'English',
         systemPrompt: body.systemPrompt || 'You are an AI Virtual Customer Assistant.',
@@ -169,9 +172,10 @@ export default async function agentsRoutes(fastify: FastifyInstance, options: Fa
 
     const nextKbId =
       body.knowledgeBaseId !== undefined
-        ? body.knowledgeBaseId === '' || body.knowledgeBaseId === null
-          ? null
-          : body.knowledgeBaseId
+        ? await validateKnowledgeBaseOwnership(
+            body.knowledgeBaseId,
+            effectiveTenantId(user) || existing.tenantId
+          )
         : existing.knowledgeBaseId;
 
     const updated = await prisma.agent.update({

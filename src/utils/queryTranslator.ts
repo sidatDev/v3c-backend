@@ -1,4 +1,7 @@
 import { openai } from './openai';
+import { TtlCache } from './ttlCache';
+
+const translationCache = new TtlCache<PreparedSearchQuery>(500, 15 * 60 * 1000);
 
 export interface PreparedSearchQuery {
   originalQuery: string;
@@ -32,7 +35,7 @@ const PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
 
   // Sidat phonetic variations (English STT + Urdu/Devanagari)
   [/\b(sidat|sidaat|siddat|sadaat|sadat|sidad|sidhat)\b/gi, 'Sidat'],
-  [/(صداد|سداد|سڈات|صدات|سدات|سِدات|सिदात|सदात|सिदत)/gu, 'Sidat'],
+  [/(سیدھے\s*تعداد|سیدات|صیدات|سداط|صداد|سداد|سڈات|صدات|سدات|سِدات|सिदात|सदात|सिदत)/gu, 'Sidat'],
 
   // Sprintly phonetic variations
   [/\b(sprintly|sprint\s*ly|sprintlee|sprintley|sprinkly)\b/gi, 'Sprintly'],
@@ -49,7 +52,7 @@ const PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
   // Common domain nouns transliterated into Urdu/Devanagari
   [/(ٹیکنالوجیز|ٹیکنالوجی|टेक्नोलॉजीज|टेक्नोलॉजी)/gu, 'Technologies'],
   [/(سرویسز|سروسیز|سروسز|سروس|सर्विसेज|सर्विस)/gu, 'services'],
-  [/(پروڈکٹس|پروڈکٹ|प्रोडक्ट्स|प्रोडक्ट)/gu, 'product'],
+  [/(پروڈکٹ\s*ایکس|پروڈکٹس|پروڈکٹ|प्रोडक्ट्स|प्रोडक्ट)/gu, 'product'],
 ];
 
 /**
@@ -101,21 +104,29 @@ export async function prepareSearchQuery(rawQuery: string): Promise<PreparedSear
     };
   }
 
+  const cached = translationCache.get(normalizedQuery);
+  if (cached) {
+    return {
+      ...cached,
+      originalQuery,
+    };
+  }
+
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
 
     try {
       const completion = await openai.chat.completions.create(
         {
           model: 'gpt-4o-mini',
           temperature: 0,
-          max_tokens: 120,
+          max_tokens: 20,
           messages: [
             {
               role: 'system',
               content:
-                'Translate the user query (which may be in Urdu, Roman Urdu, Hindi/Devanagari, or mixed English/Urdu voice transcription) into a concise, natural English search query for knowledge base retrieval. Preserve all company, brand, and product names (such as Sidat, Sprintly, EFU, Talentra, Humora, V3C) verbatim. Output ONLY the English query, with no quotes or explanation.',
+                'Translate to a concise English search query. Keep only proper nouns or brand names present in the input verbatim; never invent or add brand names. Output ONLY the English query without quotes.',
             },
             {
               role: 'user',
@@ -126,14 +137,16 @@ export async function prepareSearchQuery(rawQuery: string): Promise<PreparedSear
         { signal: controller.signal }
       );
 
-      const translated = completion.choices?.[0]?.message?.content?.trim();
+      const translated = completion.choices?.[0]?.message?.content?.trim().replace(/^["']+|["']+$/g, '');
       if (translated) {
-        return {
+        const result: PreparedSearchQuery = {
           originalQuery,
           normalizedQuery,
           translatedQuery: translated,
           wasTranslated: true,
         };
+        translationCache.set(normalizedQuery, result);
+        return result;
       }
     } finally {
       clearTimeout(timeoutId);

@@ -341,20 +341,6 @@ export async function routeMessage(
     }
   }
 
-  // 5. Global fallback if tenant has no agent or tenantId not resolved
-  if (!foundAgent) {
-    foundAgent = await prisma.agent.findFirst({
-      where: {
-        isDefault: true,
-        isActive: true,
-      },
-      orderBy: { updatedAt: 'desc' },
-    }) || await prisma.agent.findFirst({
-      where: { isActive: true },
-      orderBy: { updatedAt: 'desc' },
-    });
-  }
-
   if (!foundAgent) {
     throw new Error(`[ORCHESTRATOR] No active agent found for tenant ${tenantId}`);
   }

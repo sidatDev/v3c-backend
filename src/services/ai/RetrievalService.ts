@@ -146,17 +146,44 @@ export class RetrievalService {
             LIMIT $4;
           `
           : `
-            SELECT 
-              kc.id, 
-              kc.content, 
-              1 - (kc.embedding::vector <=> $1::vector) as similarity,
-              d.source as "sourceUrl",
-              kb.name as "sourceTitle"
-            FROM "KnowledgeChunk" kc
-            JOIN "KnowledgeBase" kb ON kc."kbId" = kb.id
-            LEFT JOIN "Document" d ON kc."documentId" = d.id
-            WHERE kb."tenantId" = $2 AND kc.embedding IS NOT NULL
-            ORDER BY kc.embedding::vector <=> $1::vector ASC
+            SELECT id, content, similarity, "sourceUrl", "sourceTitle", metadata
+            FROM (
+              (
+                SELECT
+                  kc.id::text as id,
+                  kc.content,
+                  1 - (kc.embedding::vector <=> $1::vector) as similarity,
+                  (kc.embedding::vector <=> $1::vector) as distance,
+                  d.source as "sourceUrl",
+                  kb.name as "sourceTitle",
+                  NULL::jsonb as metadata
+                FROM "KnowledgeChunk" kc
+                JOIN "KnowledgeBase" kb ON kc."kbId" = kb.id
+                LEFT JOIN "Document" d ON kc."documentId" = d.id
+                WHERE kb."tenantId" = $2 AND kc.embedding IS NOT NULL
+                ORDER BY kc.embedding::vector <=> $1::vector ASC
+                LIMIT $3
+              )
+              UNION ALL
+              (
+                SELECT
+                  dc.id::text as id,
+                  dc.content,
+                  1 - (dc.embedding::vector <=> $1::vector) as similarity,
+                  (dc.embedding::vector <=> $1::vector) as distance,
+                  NULL::text as "sourceUrl",
+                  kbe."fileName" as "sourceTitle",
+                  dc.metadata
+                FROM "DocumentChunk" dc
+                LEFT JOIN "KnowledgeBaseEntry" kbe ON dc."entryId" = kbe.id
+                WHERE dc."tenantId" = $2
+                  AND dc.embedding IS NOT NULL
+                  AND (kbe.id IS NULL OR kbe.enabled = true)
+                ORDER BY dc.embedding::vector <=> $1::vector ASC
+                LIMIT $3
+              )
+            ) combined
+            ORDER BY distance ASC
             LIMIT $3;
           `;
 
@@ -172,74 +199,25 @@ export class RetrievalService {
         const executeVectorQuery = async (tx: any): Promise<any[]> => {
           let iterativeScanApplied = false;
           if (supportsIterativeScan) {
-            try {
-              await tx.$executeRawUnsafe(`SET LOCAL hnsw.iterative_scan = strict_order;`);
-              iterativeScanApplied = true;
-            } catch (e: any) {
-              console.warn('[RetrievalService] Failed to SET LOCAL hnsw.iterative_scan = strict_order:', e?.message || e);
-            }
+            await tx.$queryRawUnsafe(`SELECT set_config('hnsw.iterative_scan', 'strict_order', true), set_config('hnsw.ef_search', '64', true);`);
+            iterativeScanApplied = true;
+          } else {
+            await tx.$queryRawUnsafe(`SELECT set_config('hnsw.ef_search', '64', true);`);
           }
 
-          try {
-            await tx.$executeRawUnsafe(`SET LOCAL hnsw.ef_search = 200;`);
-          } catch (e: any) {
-            console.warn('[RetrievalService] Failed to SET LOCAL hnsw.ef_search = 200:', e?.message || e);
-          }
-
-          console.log(`[RetrievalService] HNSW tuning applied: iterative_scan=${iterativeScanApplied ? 'strict_order' : 'skipped'}, ef_search=200`);
-
-          try {
-            if (isKbScoped) {
-              const countStats: any[] = await tx.$queryRawUnsafe(`
-                SELECT 
-                  (SELECT count(*)::int FROM "KnowledgeChunk" WHERE embedding IS NOT NULL) as global_count,
-                  (SELECT count(*)::int FROM "KnowledgeChunk" kc JOIN "KnowledgeBase" kb ON kc."kbId" = kb.id WHERE kb."tenantId" = $1 AND kc."kbId" = $2 AND kc.embedding IS NOT NULL) as tenant_count;
-              `, tenantId, kbId);
-              if (countStats && countStats.length > 0) {
-                console.log(`[RetrievalService] KB Chunk counts: global=${countStats[0].global_count} | kb_count=${countStats[0].tenant_count}`);
-              }
-            } else {
-              const countStats: any[] = await tx.$queryRawUnsafe(`
-                SELECT 
-                  (SELECT count(*)::int FROM "KnowledgeChunk" WHERE embedding IS NOT NULL) as global_count,
-                  (SELECT count(*)::int FROM "KnowledgeChunk" kc JOIN "KnowledgeBase" kb ON kc."kbId" = kb.id WHERE kb."tenantId" = $1 AND kc.embedding IS NOT NULL) as tenant_count;
-              `, tenantId);
-              if (countStats && countStats.length > 0) {
-                console.log(`[RetrievalService] Chunk counts: global=${countStats[0].global_count} | tenant=${countStats[0].tenant_count}`);
-              }
-            }
-          } catch (countErr: any) {
-            console.warn('[RetrievalService] Could not log chunk counts:', countErr?.message || countErr);
-          }
+          console.log(`[RetrievalService] HNSW tuning applied: iterative_scan=${iterativeScanApplied ? 'strict_order' : 'skipped'}, ef_search=64`);
 
           let results: any[] = await tx.$queryRawUnsafe(rawQuery, ...queryParams);
 
-          // If vectorResults.length < topK, retry with exact sequential scan
-          if (results.length < topK) {
-            console.log(`[RetrievalService] Vector results (${results.length}) < topK (${topK}). Retrying with enable_indexscan = off...`);
+          // If vectorResults is empty, retry with exact sequential scan
+          if (results.length === 0) {
+            console.log(`[RetrievalService] Vector results (0). Retrying with enable_indexscan = off...`);
             try {
               await tx.$executeRawUnsafe(`SET LOCAL enable_indexscan = off;`);
               results = await tx.$queryRawUnsafe(rawQuery, ...queryParams);
               console.log(`[RetrievalService] Sequential scan fallback returned: ${results.length} rows`);
             } catch (retryErr: any) {
               console.warn('[RetrievalService] Exact scan retry failed, keeping initial results:', retryErr?.message || retryErr);
-            }
-          }
-
-          // Fallback for non-scoped legacy searches: if 0 results in KnowledgeChunk, check legacy DocumentChunk
-          if (!isKbScoped && results.length === 0) {
-            try {
-              const legacyQuery = `
-                SELECT id, content, metadata, 1 - (embedding::vector <=> $1::vector) as similarity
-                FROM "DocumentChunk"
-                WHERE "tenantId" = $2 AND embedding IS NOT NULL
-                ORDER BY embedding::vector <=> $1::vector ASC
-                LIMIT $3;
-              `;
-              results = await tx.$queryRawUnsafe(legacyQuery, embeddingSql, tenantId, topK);
-              console.log(`[RetrievalService] Fallback to legacy DocumentChunk returned: ${results.length} rows`);
-            } catch (legacyErr: any) {
-              console.warn('[RetrievalService] Legacy DocumentChunk query error:', legacyErr?.message || legacyErr);
             }
           }
 
@@ -280,9 +258,14 @@ export class RetrievalService {
           topSimilarity = parseFloat(vectorResults[0].similarity) || 0;
           for (const res of vectorResults) {
             const sim = parseFloat(res.similarity) || 0;
-            // Content length filter: skip noise chunks with < 20 characters
-            if (!res.content || res.content.trim().length < 20) {
-              console.log(`[RetrievalService] Skipped noise chunk (content length < 20): ${res.content?.trim().length || 0} chars`);
+            // Strip noisy markdown image links (e.g. crawled footer/social icons) before length check
+            const cleanedContent = (res.content || '')
+              .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim();
+            // Content length filter: skip noise chunks with < 20 meaningful characters
+            if (cleanedContent.length < 20) {
+              console.log(`[RetrievalService] Skipped noise chunk (content length < 20): ${cleanedContent.length} chars`);
               continue;
             }
             let title = res.sourceTitle || 'Knowledge Base Chunk';
@@ -296,7 +279,7 @@ export class RetrievalService {
 
             chunks.push({
               id: res.id,
-              content: res.content,
+              content: cleanedContent,
               similarity: sim,
               sourceTitle: title,
               sourceUrl: url

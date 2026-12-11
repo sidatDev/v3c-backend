@@ -6,6 +6,7 @@ import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
+import { validateKnowledgeBaseOwnership, resolveAgentKnowledgeBaseIdOnCreate } from '../utils/kbValidation';
 import { TenantConfigCache } from '../services/cache/TenantConfigCache';
 import { EscalationService } from '../services/escalation/EscalationService';
 import dashboardKbRoutes from './dashboard-kb';
@@ -165,25 +166,7 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
     const isDefaultBool = Boolean(isDefault);
     const isActiveBool = isActive === undefined ? true : Boolean(isActive);
 
-    let validatedKbId: string | null = null;
-    if (body.knowledgeBaseId) {
-      const kb = await prisma.knowledgeBase.findUnique({
-        where: { id: body.knowledgeBaseId }
-      });
-      if (!kb) {
-        return reply.status(404).send({
-          status: 'error',
-          message: 'Knowledge base not found'
-        });
-      }
-      if (kb.tenantId !== tenantId) {
-        return reply.status(403).send({
-          status: 'error',
-          message: 'Forbidden: Cannot link agent to a Knowledge base belonging to another tenant'
-        });
-      }
-      validatedKbId = kb.id;
-    }
+    const validatedKbId = await resolveAgentKnowledgeBaseIdOnCreate(body.knowledgeBaseId, tenantId);
 
     const newAgent = await prisma.$transaction(async (tx) => {
       if (isDefaultBool) {
@@ -261,26 +244,7 @@ export default async function dashboardRoutes(fastify: FastifyInstance, options:
     if (body.language !== undefined) updateData.language = body.language;
 
     if (body.knowledgeBaseId !== undefined) {
-      if (body.knowledgeBaseId === null || body.knowledgeBaseId === '') {
-        updateData.knowledgeBaseId = null;
-      } else {
-        const kb = await prisma.knowledgeBase.findUnique({
-          where: { id: body.knowledgeBaseId }
-        });
-        if (!kb) {
-          return reply.status(404).send({
-            status: 'error',
-            message: 'Knowledge base not found'
-          });
-        }
-        if (kb.tenantId !== tenantId) {
-          return reply.status(403).send({
-            status: 'error',
-            message: 'Forbidden: Cannot link to a Knowledge base belonging to another tenant'
-          });
-        }
-        updateData.knowledgeBaseId = body.knowledgeBaseId;
-      }
+      updateData.knowledgeBaseId = await validateKnowledgeBaseOwnership(body.knowledgeBaseId, tenantId);
     }
 
     const willBeDefault = body.isDefault !== undefined ? Boolean(body.isDefault) : false;

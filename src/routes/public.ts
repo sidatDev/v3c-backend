@@ -46,7 +46,11 @@ export default async function publicRoutes(fastify: FastifyInstance, options: Fa
     let agent = null;
     if (agentId) {
       agent = await prisma.agent.findFirst({
-        where: { id: agentId }
+        where: {
+          id: agentId,
+          isActive: true,
+          ...(tenantId ? { tenantId } : {}),
+        }
       });
       if (agent && !tenantId) {
         tenantId = agent.tenantId;
@@ -57,28 +61,11 @@ export default async function publicRoutes(fastify: FastifyInstance, options: Fa
       agent = await prisma.agent.findFirst({
         where: { tenantId, isActive: true },
         orderBy: { updatedAt: 'desc' }
-      }) || await prisma.agent.findFirst({
-        where: { tenantId },
-        orderBy: { updatedAt: 'desc' }
       });
-    }
-
-    // Fallback: If no tenantId/slug specified, pick V3C agent or active agent
-    if (!agent) {
-      agent = await prisma.agent.findFirst({
-        where: { name: { contains: 'V3C' }, isActive: true },
-        orderBy: { updatedAt: 'desc' }
-      }) || await prisma.agent.findFirst({
-        where: { isActive: true },
-        orderBy: { updatedAt: 'desc' }
-      });
-      if (agent) {
-        tenantId = agent.tenantId;
-      }
     }
 
     if (!tenantId || !agent) {
-      throw new AppError('Invalid tenant slug, public key, or agent ID. No default agent configured.', 404);
+      throw new AppError('Invalid tenant slug, public key, or no active agent configured for this tenant.', 404);
     }
 
     const tenant = await prisma.tenant.findUnique({
@@ -183,7 +170,8 @@ ${snippets}`;
     }
 
     const agent = await prisma.agent.findFirst({
-      where: { tenantId: tenant.id }
+      where: { tenantId: tenant.id, isActive: true },
+      orderBy: { updatedAt: 'desc' }
     });
 
     return {

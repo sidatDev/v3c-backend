@@ -1,7 +1,10 @@
 import dotenv from 'dotenv';
 import OpenAI from 'openai';
+import { TtlCache } from './ttlCache';
 
 dotenv.config();
+
+const embeddingCache = new TtlCache<number[]>(500, 15 * 60 * 1000);
 
 const apiKey = process.env.OPENAI_API_KEY;
 
@@ -14,14 +17,24 @@ export const openai = new OpenAI({
  */
 export const generateEmbedding = async (text: string): Promise<number[]> => {
   if (!text || text.trim().length === 0) return [];
-  
+
+  const cleanedInput = text.replace(/\n/g, ' ').trim();
+  const cached = embeddingCache.get(cleanedInput);
+  if (cached) {
+    return cached;
+  }
+
   try {
     const response = await openai.embeddings.create({
       model: 'text-embedding-3-small',
-      input: text.replace(/\n/g, ' '),
+      input: cleanedInput,
     });
 
-    return response.data[0].embedding;
+    const embedding = response.data[0].embedding;
+    if (embedding && embedding.length > 0) {
+      embeddingCache.set(cleanedInput, embedding);
+    }
+    return embedding;
   } catch (error: any) {
     console.error('[OpenAI Embedding Error]:', error?.message || error);
     return [];

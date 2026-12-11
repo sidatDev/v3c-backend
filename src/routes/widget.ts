@@ -7,6 +7,7 @@ import { AppError } from '../middleware/error';
 import { openai } from '../utils/openai';
 import { TenantConfigCache } from '../services/cache/TenantConfigCache';
 import { applyTenantScope } from '../utils/tenantScope';
+import { resolveAgentKnowledgeBaseIdOnCreate } from '../utils/kbValidation';
 
 export default async function widgetRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
 
@@ -72,10 +73,12 @@ export default async function widgetRoutes(fastify: FastifyInstance, options: Fa
       if (!tenantId) {
         throw new AppError('Tenant ID missing for creating agent', 400);
       }
+      const defaultKbId = await resolveAgentKnowledgeBaseIdOnCreate(undefined, tenantId);
       agent = await prisma.agent.create({
         data: {
           id: randomUUID(),
           tenantId,
+          knowledgeBaseId: defaultKbId,
           name: 'V3C AI Assistant',
           voice: 'alloy',
           language: 'English',
