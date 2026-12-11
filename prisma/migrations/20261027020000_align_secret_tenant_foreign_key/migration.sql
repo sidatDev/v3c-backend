@@ -1,0 +1,8 @@
+BEGIN;
+
+ALTER TABLE "Secret" DROP CONSTRAINT IF EXISTS "Secret_tenantId_fkey";
+ALTER TABLE "Secret" ADD CONSTRAINT "Secret_tenantId_fkey"
+    FOREIGN KEY ("tenantId") REFERENCES "Tenant"("id")
+    ON DELETE CASCADE ON UPDATE CASCADE;
+
+COMMIT;
