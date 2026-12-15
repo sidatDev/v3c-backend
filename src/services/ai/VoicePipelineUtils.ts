@@ -372,6 +372,20 @@ export function getPromptInjectionRefusal(isUrdu: boolean): string {
     : 'I cannot fulfill requests attempting to alter system instructions. How can I assist you with our services today?';
 }
 
+const WHISPER_SILENCE_HALLUCINATIONS: RegExp =
+  /^(ٹھیک ہے|ٹھیک|شکریہ|جی|جی ہاں|ہاں|نہیں|اچھا|thank\s*you|thanks|ok|okay|yes|no|bye|you|um+|uh+)\.?$/i;
+
+/**
+ * Detects short Whisper-Urdu silence/echo hallucinations (e.g. "ٹھیک ہے", "شکریہ", "Thank you")
+ * so they can be ignored when triggered right after AI audio output.
+ */
+export function isEchoOrSilenceHallucination(text: string): boolean {
+  if (!text) return true;
+  const cleaned = text.trim().replace(/[۔\.!,?؟]+$/g, '').trim();
+  if (!cleaned) return true;
+  return WHISPER_SILENCE_HALLUCINATIONS.test(cleaned);
+}
+
 
 
 

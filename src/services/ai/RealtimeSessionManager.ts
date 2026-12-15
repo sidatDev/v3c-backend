@@ -12,7 +12,7 @@ import { AiLogService } from '../logger/AiLogService';
 import { LeadQualificationService } from './LeadQualificationService';
 import {
   isNoisyTranscript, normalizeHindiToUrdu, detectDominantLanguage, computeThinkingDelay,
-  isConversationalGreeting, isConversationalAffirmation, contextualizeQuery, detectCompetitor,
+  isConversationalGreeting, isConversationalAffirmation, isEchoOrSilenceHallucination, contextualizeQuery, detectCompetitor,
   evaluateScopeAndRefusal, isFemaleVoice, buildConciseSessionInstructions, isGenericMarketingTitle,
   normalizeSidatTerms, getSalesRefusalText, getGreetingText, getTurnCapNotice,
   getPromptInjectionRefusal, ts, resolveSelectedVoice
@@ -52,6 +52,7 @@ export class RealtimeSessionManager {
   private greetingSent: boolean = false;
   private sessionReadySent: boolean = false;
   private isResponseInProgress: boolean = false;
+  private lastAiResponseDoneAt: number = 0;
   private isClosingGracefully: boolean = false;
   private isTurnCapReached: boolean = false;
   private lastTurnTimestamp: number = 0;
@@ -318,6 +319,7 @@ export class RealtimeSessionManager {
               turn_detection: {
                 type: 'server_vad',
                 create_response: false,
+                threshold: 0.7,
                 silence_duration_ms: 450,
                 prefix_padding_ms: 200,
               },
@@ -417,6 +419,7 @@ export class RealtimeSessionManager {
       }
 
       if (event.type === 'response.done') {
+        this.lastAiResponseDoneAt = Date.now();
         console.log('\n✅ [AI RESPONSE DONE] Usage:', event.response?.usage);
         if (this.tenantConfig && this.sessionIdNum && this.aiTranscriptBuffer.trim()) {
           await ConversationService.saveMessage(this.dbClient, {
@@ -489,6 +492,16 @@ export class RealtimeSessionManager {
         event.type === 'conversation.item.input_audio_transcription.completed' &&
         event.transcript
       ) {
+        const rawSpeech = event.transcript.trim();
+        if (!rawSpeech || !this.tenantConfig) return;
+
+        // Ignore Whisper silence/echo hallucinations (e.g., "ٹھیک ہے", "شکریہ") during or right after AI speech
+        const msSinceAiDone = Date.now() - this.lastAiResponseDoneAt;
+        if ((this.isResponseInProgress || msSinceAiDone < 1500) && isEchoOrSilenceHallucination(rawSpeech)) {
+          console.log(`[PIPELINE ${ts()}] 🔇 IGNORED echo/silence hallucination (${msSinceAiDone}ms after AI): "${rawSpeech}"`);
+          return;
+        }
+
         // Cancel any autonomous in-flight response only if one is active
         if (this.isResponseInProgress && this.openAiWs && this.openAiWs.readyState === WebSocket.OPEN) {
           try {
@@ -499,8 +512,6 @@ export class RealtimeSessionManager {
         this.aiTranscriptBuffer = '';
 
         console.log('\n🗣️ [USER SAID]:', event.transcript);
-        const rawSpeech = event.transcript.trim();
-        if (!rawSpeech || !this.tenantConfig) return;
 
         // Reset silence timeout on user activity
         this.resetSilenceTimeout();
