@@ -309,15 +309,21 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
 
     const tenantId = targetUser.tenantId;
 
+    // Inspect existing public tables once so missing/unmigrated tables are safely skipped
+    const existingTableRows = await prisma.$queryRawUnsafe<{ table_name: string }[]>(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+    );
+    const existingTables = new Set(existingTableRows.map((r) => r.table_name));
+
     await prisma.$transaction(async (tx) => {
       if (!tenantId) {
-        await tx.auditLog.deleteMany({ where: { userId: id } });
-        await tx.notification.deleteMany({ where: { userId: id } });
-        await tx.subscription.deleteMany({ where: { userId: id } });
-        await tx.refreshToken.deleteMany({ where: { userId: id } });
-        await tx.userSession.deleteMany({ where: { userId: id } });
-        await tx.userRole.deleteMany({ where: { userId: id } });
-        await tx.adminProfile.deleteMany({ where: { userId: id } });
+        if (existingTables.has('AuditLog')) await tx.auditLog.deleteMany({ where: { userId: id } });
+        if (existingTables.has('Notification')) await tx.notification.deleteMany({ where: { userId: id } });
+        if (existingTables.has('Subscription')) await tx.subscription.deleteMany({ where: { userId: id } });
+        if (existingTables.has('RefreshToken')) await tx.refreshToken.deleteMany({ where: { userId: id } });
+        if (existingTables.has('UserSession')) await tx.userSession.deleteMany({ where: { userId: id } });
+        if (existingTables.has('UserRole')) await tx.userRole.deleteMany({ where: { userId: id } });
+        if (existingTables.has('AdminProfile')) await tx.adminProfile.deleteMany({ where: { userId: id } });
         await tx.user.delete({ where: { id } });
         return;
       }
@@ -330,65 +336,65 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       const userIds = Array.from(new Set([id, ...tenantUsers.map((u) => u.id)]));
 
       // 1. Delete deepest child records referencing Tenant / Agent / Session / Lead / User
-      await tx.conversationEvaluation.deleteMany({ where: { tenantId } });
-      await tx.conversation.deleteMany({ where: { tenantId } });
-      await tx.guardrailLog.deleteMany({ where: { tenantId } });
-      await tx.integrationLog.deleteMany({ where: { tenantId } });
-      await tx.note.deleteMany({ where: { tenantId } });
-      await tx.aiLog.deleteMany({ where: { tenantId } });
-      await tx.escalation.deleteMany({ where: { tenantId } });
-      await tx.interestedClient.deleteMany({ where: { tenantId } });
-      await tx.potentialClient.deleteMany({ where: { tenantId } });
-      await tx.voipCall.deleteMany({ where: { tenantId } });
-      await tx.auditLog.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
-      await tx.notification.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('ConversationEvaluation')) await tx.conversationEvaluation.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Conversation')) await tx.conversation.deleteMany({ where: { tenantId } });
+      if (existingTables.has('GuardrailLog')) await tx.guardrailLog.deleteMany({ where: { tenantId } });
+      if (existingTables.has('IntegrationLog')) await tx.integrationLog.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Note')) await tx.note.deleteMany({ where: { tenantId } });
+      if (existingTables.has('AiLog')) await tx.aiLog.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Escalation')) await tx.escalation.deleteMany({ where: { tenantId } });
+      if (existingTables.has('InterestedClient')) await tx.interestedClient.deleteMany({ where: { tenantId } });
+      if (existingTables.has('PotentialClient')) await tx.potentialClient.deleteMany({ where: { tenantId } });
+      if (existingTables.has('VoipCall')) await tx.voipCall.deleteMany({ where: { tenantId } });
+      if (existingTables.has('AuditLog')) await tx.auditLog.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('Notification')) await tx.notification.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
 
       // 2. Delete sessions, leads, visitors
-      await tx.lead.deleteMany({ where: { tenantId } });
-      await tx.visitorSession.deleteMany({ where: { tenantId } });
-      await tx.visitor.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Lead')) await tx.lead.deleteMany({ where: { tenantId } });
+      if (existingTables.has('VisitorSession')) await tx.visitorSession.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Visitor')) await tx.visitor.deleteMany({ where: { tenantId } });
 
       // 3. Delete RAG / KB / agent config records
-      await tx.documentChunk.deleteMany({ where: { tenantId } });
-      await tx.llamaindexnode.deleteMany({ where: { tenant_id: tenantId } });
-      await tx.crawledPage.deleteMany({ where: { tenantId } });
-      await tx.knowledgeBaseEntry.deleteMany({ where: { tenantId } });
-      await tx.quickQuestion.deleteMany({ where: { tenantId } });
-      await tx.agentTopicLink.deleteMany({ where: { tenantId } });
-      await tx.retrievalConfig.deleteMany({ where: { tenantId } });
-      await tx.guardrailConfig.deleteMany({ where: { tenantId } });
-      await tx.persona.deleteMany({ where: { tenantId } });
-      await tx.widgetConfig.deleteMany({ where: { tenantId } });
+      if (existingTables.has('DocumentChunk')) await tx.documentChunk.deleteMany({ where: { tenantId } });
+      if (existingTables.has('llamaindexnode')) await tx.llamaindexnode.deleteMany({ where: { tenant_id: tenantId } });
+      if (existingTables.has('CrawledPage')) await tx.crawledPage.deleteMany({ where: { tenantId } });
+      if (existingTables.has('KnowledgeBaseEntry')) await tx.knowledgeBaseEntry.deleteMany({ where: { tenantId } });
+      if (existingTables.has('QuickQuestion')) await tx.quickQuestion.deleteMany({ where: { tenantId } });
+      if (existingTables.has('AgentTopicLink')) await tx.agentTopicLink.deleteMany({ where: { tenantId } });
+      if (existingTables.has('RetrievalConfig')) await tx.retrievalConfig.deleteMany({ where: { tenantId } });
+      if (existingTables.has('GuardrailConfig')) await tx.guardrailConfig.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Persona')) await tx.persona.deleteMany({ where: { tenantId } });
+      if (existingTables.has('WidgetConfig')) await tx.widgetConfig.deleteMany({ where: { tenantId } });
 
       // 4. Delete agents, knowledge bases, integrations, billing & config
-      await tx.agent.deleteMany({ where: { tenantId } });
-      await tx.knowledgeBase.deleteMany({ where: { tenantId } });
-      await tx.integration.deleteMany({ where: { tenantId } });
-      await tx.voipConfig.deleteMany({ where: { tenantId } });
-      await tx.secret.deleteMany({ where: { tenantId } });
-      await tx.configuration.deleteMany({ where: { tenantId } });
-      await tx.invoice.deleteMany({ where: { tenantId } });
-      await tx.paymentIdempotencyLedger.deleteMany({ where: { tenantId } });
-      await tx.paymentMethod.deleteMany({ where: { tenantId } });
-      await tx.subscription.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
-      await tx.plan.deleteMany({ where: { tenantId } });
-      await tx.product.deleteMany({ where: { tenantId } });
-      await tx.usage.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Agent')) await tx.agent.deleteMany({ where: { tenantId } });
+      if (existingTables.has('KnowledgeBase')) await tx.knowledgeBase.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Integration')) await tx.integration.deleteMany({ where: { tenantId } });
+      if (existingTables.has('VoipConfig')) await tx.voipConfig.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Secret')) await tx.secret.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Configuration')) await tx.configuration.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Invoice')) await tx.invoice.deleteMany({ where: { tenantId } });
+      if (existingTables.has('PaymentIdempotencyLedger')) await tx.paymentIdempotencyLedger.deleteMany({ where: { tenantId } });
+      if (existingTables.has('PaymentMethod')) await tx.paymentMethod.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Subscription')) await tx.subscription.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('Plan')) await tx.plan.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Product')) await tx.product.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Usage')) await tx.usage.deleteMany({ where: { tenantId } });
 
       // 5. Delete auth/RBAC/team records
-      await tx.refreshToken.deleteMany({ where: { userId: { in: userIds } } });
-      await tx.userSession.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
-      await tx.userRole.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
-      await tx.adminProfile.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
-      await tx.teamMember.deleteMany({ where: { tenantId } });
+      if (existingTables.has('RefreshToken')) await tx.refreshToken.deleteMany({ where: { userId: { in: userIds } } });
+      if (existingTables.has('UserSession')) await tx.userSession.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('UserRole')) await tx.userRole.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('AdminProfile')) await tx.adminProfile.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
+      if (existingTables.has('TeamMember')) await tx.teamMember.deleteMany({ where: { tenantId } });
 
       // 6. Delete user accounts first, then tenant-owned structural records
       await tx.user.deleteMany({ where: { id: { in: userIds } } });
 
-      await tx.role.deleteMany({ where: { tenantId } });
-      await tx.department.deleteMany({ where: { tenantId } });
-      await tx.domain.deleteMany({ where: { tenantId } });
-      await tx.tenantLimit.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Role')) await tx.role.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Department')) await tx.department.deleteMany({ where: { tenantId } });
+      if (existingTables.has('Domain')) await tx.domain.deleteMany({ where: { tenantId } });
+      if (existingTables.has('TenantLimit')) await tx.tenantLimit.deleteMany({ where: { tenantId } });
 
       // 7. Finally delete the tenant / workspace itself
       await tx.tenant.delete({ where: { id: tenantId } });
