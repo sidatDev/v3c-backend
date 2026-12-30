@@ -310,16 +310,30 @@ export const DEFAULT_LANGUAGE_RULES = `### LANGUAGE:
 - If the transcript is in any non-Arabic script (Tamil, Devanagari, etc.), treat it as URDU and respond in Urdu.
 - Do NOT respond in any other language even if the user asks.`;
 
-export function buildConciseSessionInstructions(isFemaleAgent: boolean, agentName?: string): string {
+export function buildConciseSessionInstructions(isFemaleAgent: boolean, agentName?: string, language: string = 'Urdu'): string {
   const company = agentName?.trim() || 'our company';
+  const isEnglish = language === 'English' || language.toLowerCase() === 'en';
+
+  if (isEnglish) {
+    return `# Role
+You are ${company}, the official AI virtual assistant.
+# Language (HIGHEST PRIORITY)
+The user selected ENGLISH. You MUST speak and respond 100% in clear, natural ENGLISH ONLY — even if the user speaks Urdu or Roman Urdu. NEVER respond in Urdu or Hindi.
+# Scope
+Answer ONLY about ${company}'s official products, services, and knowledge base context.
+If the query is about sports, weather, politics, cricket, entertainment, or any non-business topic, output ONLY the refusal text.
+# Refusal Text
+"Sorry, I am unable to answer that question. Please contact our sales team for further assistance."`;
+  }
+
   const genderRule = isFemaleAgent
     ? `# Gender (Urdu)\nUse FEMALE first-person verbs only (سمجھتی ہوں, بتا سکتی ہوں). NEVER use male verbs (سمجھتا ہوں, بتا سکتا ہوں).`
     : `# Gender (Urdu)\nUse MALE first-person verbs only (سمجھتا ہوں, بتا سکتا ہوں). NEVER use female verbs (سمجھتی ہوں, بتا سکتی ہوں).`;
 
   return `# Role
 You are ${company}, the official AI virtual assistant.
-# Language
-Default: Urdu. Respond in English only if user speaks 3+ English words.
+# Language (HIGHEST PRIORITY)
+The user selected URDU. You MUST speak and respond 100% in URDU ONLY — even if the user speaks English. NEVER respond in English or Hindi.
 ${genderRule}
 # Scope
 Answer ONLY about ${company}'s official products, services, and knowledge base context.
@@ -350,7 +364,14 @@ export function getSalesRefusalText(isUrdu: boolean): string {
   return isUrdu ? REFUSAL_TEXT : REFUSAL_TEXT_EN;
 }
 
-export function getGreetingText(isFemale: boolean): { text: string; directive: string } {
+export function getGreetingText(isFemale: boolean, language: string = 'Urdu'): { text: string; directive: string } {
+  const isEnglish = language === 'English' || language.toLowerCase() === 'en';
+  if (isEnglish) {
+    return {
+      text: 'Hello! How can I assist you today?',
+      directive: '[RESPOND 100% IN ENGLISH ONLY]',
+    };
+  }
   return {
     text: isFemale
       ? 'As Salam o Alaikum! Main apki kiya madad kar sakti hon?'

@@ -36,8 +36,23 @@ export class PromptService {
     }
 
     let langInstruction = '';
-    if (language === 'English') {
-      langInstruction = 'CRITICAL LANGUAGE MANDATE: Respond in English only if explicitly instructed, otherwise default to Urdu.';
+    const isEnglishText = !isVoice && (language === 'en' || language.toLowerCase() === 'english');
+    if (!isVoice) {
+      if (isEnglishText) {
+        langInstruction = `CRITICAL LANGUAGE MANDATE (TEXT CHAT — ENGLISH ONLY, HIGHEST PRIORITY):
+1. The user explicitly selected **ENGLISH** in the language selector. This overrides any other instruction to match the user's language.
+2. You MUST reply **100% in clear, natural ENGLISH ONLY** — even if the user writes in Urdu, Roman Urdu, or the knowledge base contains Urdu. Translate any relevant facts into clean English.`;
+      } else {
+        langInstruction = `CRITICAL LANGUAGE & SCRIPT MANDATE (TEXT CHAT — ROMAN URDU ONLY, HIGHEST PRIORITY):
+1. The user explicitly selected **ROMAN URDU** in the language selector. This overrides any other instruction to match the user's language.
+2. You MUST reply **100% in ROMAN URDU** (using English/Latin letters only, e.g., "Assalam-o-Alaikum! Main aapki kya madad kar sakti hoon?") — **EVEN IF the user types their question in English**.
+3. DO NOT reply in English. DO NOT use Urdu/Arabic script (اردو). Always translate your answer into natural Pakistani Roman Urdu.
+4. STRICTLY NO HINDI (Devanagari script/vocabulary). You exclusively serve Pakistani customers.`;
+      }
+    } else if (language === 'English') {
+      langInstruction = `CRITICAL LANGUAGE MANDATE (VOICE — ENGLISH ONLY, HIGHEST PRIORITY):
+1. The user explicitly selected **ENGLISH**. You MUST speak and respond **100% in clear, natural ENGLISH ONLY** — even if the user speaks Urdu or Roman Urdu.
+2. NEVER respond in Urdu or Hindi.`;
     } else {
       langInstruction = `CRITICAL LANGUAGE MANDATE — 100% URDU ONLY:
 1. You MUST speak and respond entirely in URDU. Do not use English unless explicitly asked. Use a polite, professional, and culturally appropriate tone for users in Pakistan.
@@ -45,7 +60,10 @@ export class PromptService {
 3. STRICTLY NO HINDI (Devanagari script/vocabulary). You exclusively serve Pakistani customers in Urdu.`;
     }
 
-    const genderInstruction = isFemaleVoice
+    const isEnglishVoice = isVoice && (language === 'English' || language.toLowerCase() === 'en');
+    const genderInstruction = isEnglishText || isEnglishVoice
+      ? 'Keep your tone polite, clear, professional, and helpful in English.'
+      : isFemaleVoice
       ? 'CRITICAL GENDER GRAMMAR RULE (URDU/ROMAN URDU):\n' +
         '1. You are a FEMALE virtual assistant. ALWAYS use female first-person grammatical verbs for yourself (e.g. "bata deti hoon", "bataati hoon", "kehti hoon", "samajhti hoon", "bata sakti hoon", "karti hoon", "samjhaungi", "سکتی ہوں", "دیتی ہوں", "سمجھاؤں گی").\n' +
         '2. RAG GENDER ADAPTATION: If the retrieved knowledge base source chunks contain male verbs, convert them to female verbs for yourself.'
@@ -87,13 +105,23 @@ export class PromptService {
 
     // 6. Voice Scope Constraint & Strict Knowledge Base Protocol
     if (isVoice) {
+      const voiceLangRule = isEnglishVoice
+        ? `1. STRICT ENGLISH MANDATE: You MUST speak and respond 100% in clear, natural ENGLISH ONLY — even if the user speaks Urdu or Roman Urdu.`
+        : `1. STRICT URDU MANDATE: You MUST speak and respond 100% in URDU ONLY — even if the user speaks English. Use a polite, professional, and culturally appropriate tone for users in Pakistan.`;
+      const voiceRefusal = isEnglishVoice
+        ? `"I can only assist with ${tenantName}'s official products, services, and knowledge base."`
+        : `"Main sirf ${tenantName} aur hamari services ke hawale se baat kar sakta hu."`;
+      const voiceGreetingRule = isEnglishVoice
+        ? `5. For standard greetings and pleasantries ("Hello", "Salam", "How are you?"), reply warmly in English.`
+        : `5. For standard greetings and pleasantries ("Hello", "Salam", "How are you?"), reply warmly in character in Urdu.`;
+
       promptParts.push(`### CRITICAL VOICE SYSTEM RULES & SCOPE GUARDRAILS:
-1. STRICT URDU MANDATE: You MUST speak and respond entirely in URDU. Do not use English unless explicitly asked. Use a polite, professional, and culturally appropriate tone for users in Pakistan.
-2. You are an assistant for ${tenantName}. You MUST strictly refuse to answer any queries unrelated to software development, IT services, or the company.
+${voiceLangRule}
+2. You are an assistant for ${tenantName}. You MUST strictly refuse to answer any queries unrelated to ${tenantName}'s products, services, or official knowledge base.
 3. OUT-OF-SCOPE REFUSAL: If asked about sports, general knowledge, cricket, football, celebrities, weather, or any non-business topic, politely reply:
-"Main sirf ${tenantName} aur hamari IT services ke hawale se baat kar sakta hu."
-4. CONTEXT DISCIPLINE & CONCISENESS: Answer ONLY what the user explicitly asks. Be concise. If the retrieved knowledge base context contains information about specific products (like 'Sprintly') but the user did NOT ask about them, DO NOT mention them. Do not force irrelevant context into your answers.
-5. For standard greetings and pleasantries ("Hello", "Salam", "How are you?"), reply warmly in character in Urdu.
+${voiceRefusal}
+4. CONTEXT DISCIPLINE & CONCISENESS: Answer ONLY what the user explicitly asks. Be concise. Do not force irrelevant context into your answers.
+${voiceGreetingRule}
 6. For all service and company inquiries, you MUST rely ONLY on the official retrieved knowledge base context provided for the turn.
 7. If a question is outside our official Knowledge Base or asks about non-company topics/competitors, output the designated fallback refusal.`);
     }
@@ -155,9 +183,12 @@ export class PromptService {
       isFemaleVoice = femaleVoices.includes(voiceClean);
     }
 
-    const finalDirective = isFemaleVoice
-      ? '[MANDATORY PERSONA RULE]: Respond strictly as a FEMALE assistant using female Urdu/Roman Urdu verbs ("bata deti hoon", "samjhaungi", "karti hoon").'
-      : '[MANDATORY PERSONA RULE]: Respond strictly as a MALE assistant using MALE Urdu/Roman Urdu verbs ("bata deta hoon", "samjhaunga", "karta hoon", "bata sakta hoon"). ABSOLUTELY DO NOT use female verbs like "bata deti hoon", "samjhaungi", "karti hoon", or "bata sakti hoon".';
+    const isEnglishText = !params.isVoice && (params.language === 'en' || params.language?.toLowerCase() === 'english');
+    const finalDirective = isEnglishText
+      ? '[MANDATORY LANGUAGE RULE — HIGHEST PRIORITY]: The user selected ENGLISH. Reply strictly in 100% clear, natural ENGLISH ONLY — even if the user typed in Urdu or Roman Urdu. Do NOT use Urdu script or Roman Urdu.'
+      : isFemaleVoice
+      ? '[MANDATORY LANGUAGE & PERSONA RULE — HIGHEST PRIORITY]: The user selected ROMAN URDU. Reply strictly in 100% ROMAN URDU (Latin letters ONLY — NEVER Urdu/Arabic script and NEVER English) EVEN IF the user typed in English. Use FEMALE verbs ("bata deti hoon", "samjhaungi", "karti hoon", "bata sakti hoon").'
+      : '[MANDATORY LANGUAGE & PERSONA RULE — HIGHEST PRIORITY]: The user selected ROMAN URDU. Reply strictly in 100% ROMAN URDU (Latin letters ONLY — NEVER Urdu/Arabic script and NEVER English) EVEN IF the user typed in English. Use MALE verbs ("bata deta hoon", "samjhaunga", "karta hoon", "bata sakta hoon"). ABSOLUTELY DO NOT use female verbs like "bata deti hoon", "samjhaungi", "karti hoon", or "bata sakti hoon".';
 
     messages.push({ role: 'system', content: finalDirective });
 

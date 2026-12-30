@@ -318,7 +318,7 @@ export class RealtimeSessionManager {
       });
 
       const isFemaleAgent = isFemaleVoice(this.tenantConfig?.agent?.voiceSettings, this.selectedVoice);
-      const sessionInstructions = buildConciseSessionInstructions(isFemaleAgent, this.tenantConfig?.agent?.name);
+      const sessionInstructions = buildConciseSessionInstructions(isFemaleAgent, this.tenantConfig?.agent?.name, this.language);
 
       const sessionConfig = {
         type: 'session.update',
@@ -329,7 +329,7 @@ export class RealtimeSessionManager {
             input: {
               transcription: {
                 model: 'whisper-1',
-                language: 'ur',
+                language: this.language === 'English' ? 'en' : 'ur',
               },
               turn_detection: {
                 type: 'server_vad',
@@ -396,13 +396,17 @@ export class RealtimeSessionManager {
         if (!this.greetingSent) {
           this.greetingSent = true;
           const isFemale = isFemaleVoice(this.tenantConfig?.agent?.voiceSettings, this.selectedVoice);
-          const greeting = getGreetingText(isFemale);
+          const greeting = getGreetingText(isFemale, this.language);
+          const greetPrompt =
+            this.language === 'English'
+              ? `${greeting.directive}\n[GREETING DIRECTIVE]: Speak EXACTLY this greeting text in clear English: "${greeting.text}"`
+              : `${greeting.directive}\n[GREETING DIRECTIVE]: Speak EXACTLY this greeting text in clear Urdu: "${greeting.text}"`;
 
           console.log(`[PIPELINE ${ts()}] → SENDING response.create() [INITIAL GREETING]`);
           this.sendResponseCreate({
             type: 'response.create',
             response: {
-              instructions: `${greeting.directive}\n[GREETING DIRECTIVE]: Speak EXACTLY this greeting text in clear Urdu: "${greeting.text}"`,
+              instructions: greetPrompt,
             },
           });
         }
@@ -558,24 +562,9 @@ export class RealtimeSessionManager {
 
         console.log(`[PIPELINE ${ts()}] ↓ transcription.completed (Turn #${this.turnCount}) — "${userSpeech.substring(0, 80)}"`);
 
-        const prevLang = this.sessionPreferredLanguage;
-        const dominantLang = detectDominantLanguage(userSpeech);
-
-        if (this.sessionPreferredLanguage === dominantLang) {
-          this.languageConfidenceStreak++;
-        } else if (!this.sessionPreferredLanguage) {
-          this.sessionPreferredLanguage = dominantLang;
-          this.languageConfidenceStreak = 1;
-        } else {
-          if (this.languageConfidenceStreak >= 2 || userSpeech.split(/\s+/).length >= 4) {
-            console.log(`[PIPELINE ${ts()}] 🌐 Session language switched: ${this.sessionPreferredLanguage} ➔ ${dominantLang}`);
-            this.sessionPreferredLanguage = dominantLang;
-            this.languageConfidenceStreak = 1;
-          }
-        }
-
-        const detectedLanguage: 'English' | 'Urdu' | 'RomanUrdu' = dominantLang;
-        const isUrdu = detectedLanguage === 'Urdu' || detectedLanguage === 'RomanUrdu';
+        // Strictly follow the language selected by the user in the language selector (no auto-switching)
+        const detectedLanguage: 'English' | 'Urdu' = this.language === 'English' ? 'English' : 'Urdu';
+        const isUrdu = detectedLanguage === 'Urdu';
 
         // ── Security Layer 1: Anti-Bot Turn Cooldown Throttling ──────────────
         const nowMs = Date.now();
