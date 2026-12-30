@@ -332,7 +332,23 @@ export default async function authRoutes(fastify: FastifyInstance, options: Fast
       return { status: 'success', data: null };
     }
 
-    const roleLevel = userPayload.roleLevel || (userPayload.role === 'super_admin' ? 'L0_PLATFORM' : 'L4_AGENT');
+    const roleToLevel = (role?: string): string => {
+      switch (role) {
+        case 'super_admin':
+          return 'L0_PLATFORM';
+        case 'group_manager':
+          return 'L1_GROUP';
+        case 'manager':
+        case 'owner':
+        case 'company_admin':
+          return 'L2_COMPANY';
+        case 'dept_manager':
+          return 'L3_DEPARTMENT';
+        default:
+          return 'L4_AGENT';
+      }
+    };
+    const roleLevel = userPayload.roleLevel || roleToLevel(userPayload.role || user.role);
 
     return {
       status: 'success',

@@ -73,18 +73,18 @@ export const protect = async (request: FastifyRequest, reply: FastifyReply) => {
   } else if (userRoles.some(ur => ur.Role.level === 'L1_GROUP')) {
     resolvedLevel = 'L1_GROUP';
     resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L1_GROUP')?.Role.name || 'group_manager';
-  } else if (userRoles.some(ur => ur.Role.level === 'L2_COMPANY')) {
+  } else if (userRoles.some(ur => ur.Role.name === 'manager' || ur.Role.level === 'L2_COMPANY')) {
     resolvedLevel = 'L2_COMPANY';
-    resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L2_COMPANY')?.Role.name || 'manager';
+    resolvedRoleName = userRoles.find(ur => ur.Role.name === 'manager' || ur.Role.level === 'L2_COMPANY')?.Role.name || 'manager';
   } else if (userRoles.some(ur => ur.Role.level === 'L3_DEPARTMENT')) {
     resolvedLevel = 'L3_DEPARTMENT';
     resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L3_DEPARTMENT')?.Role.name || 'dept_manager';
+  } else if (session.User?.role === 'manager' || session.User?.role === 'company_admin' || session.User?.role === 'owner') {
+    resolvedLevel = 'L2_COMPANY';
+    resolvedRoleName = session.User.role;
   } else if (userRoles.some(ur => ur.Role.level === 'L4_AGENT')) {
     resolvedLevel = 'L4_AGENT';
     resolvedRoleName = userRoles.find(ur => ur.Role.level === 'L4_AGENT')?.Role.name || 'member';
-  } else if (session.User?.role === 'manager') {
-    resolvedLevel = 'L2_COMPANY';
-    resolvedRoleName = 'manager';
   } else if (userRoles.length > 0) {
     resolvedLevel = userRoles[0].Role.level || 'L4_AGENT';
     resolvedRoleName = userRoles[0].Role.name || 'member';

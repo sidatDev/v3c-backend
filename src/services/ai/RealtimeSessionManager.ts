@@ -318,7 +318,7 @@ export class RealtimeSessionManager {
       });
 
       const isFemaleAgent = isFemaleVoice(this.tenantConfig?.agent?.voiceSettings, this.selectedVoice);
-      const sessionInstructions = buildConciseSessionInstructions(isFemaleAgent);
+      const sessionInstructions = buildConciseSessionInstructions(isFemaleAgent, this.tenantConfig?.agent?.name);
 
       const sessionConfig = {
         type: 'session.update',
@@ -450,55 +450,54 @@ export class RealtimeSessionManager {
         }
         this.aiTranscriptBuffer = '';
 
+        const usage = event.response?.usage;
+        const promptTokens = usage?.input_tokens ?? usage?.prompt_tokens ?? 0;
+        const completionTokens = usage?.output_tokens ?? usage?.completion_tokens ?? 0;
+        const latencyMs = this.turnStartTime > 0 ? Date.now() - this.turnStartTime : 0;
+
         if (this.pendingTurnAudit) {
-          this.pendingTurnAudit.latencyMs = Date.now() - this.turnStartTime;
-          const usage = event.response?.usage;
-          const promptTokens = usage?.input_tokens ?? usage?.prompt_tokens ?? 0;
-          const completionTokens = usage?.output_tokens ?? usage?.completion_tokens ?? 0;
+          this.pendingTurnAudit.latencyMs = latencyMs;
           if (usage) {
             this.pendingTurnAudit.totalTokens = usage.total_tokens ?? (promptTokens + completionTokens);
           }
           VoiceAuditLogger.printFinal(this.pendingTurnAudit);
-
-          if (this.tenantConfig) {
-            AiLogService.logRequest({
-              tenantId: this.tenantConfig.tenantId,
-              agentId: this.tenantConfig.agent.id,
-              visitorSessionId: this.sessionIdNum || undefined,
-              mode: 'voice',
-              userQuery: this.lastUserTurn || 'Realtime Voice Turn',
-              modelUsed: 'gpt-realtime-mini',
-              voiceUsed: this.selectedVoice,
-              promptTokens,
-              completionTokens,
-              latencyMs: this.pendingTurnAudit.latencyMs
-            });
-
-            // Re-check voice token allocation after turn completes
-            TokenAllocationService.isModeQuotaDepleted(this.tenantConfig.tenantId, 'voice')
-              .then((status) => {
-                if (status.depleted && !this.isClosingGracefully) {
-                  this.gracefulClose(
-                    `Voice token limit reached (${status.used.toLocaleString()} / ${(status.limit ?? 0).toLocaleString()} tokens).`
-                  );
-                }
-              })
-              .catch(() => {});
-          }
-
-          if (this.sessionIdNum) {
-            const voiceCost = (promptTokens * 0.01 + completionTokens * 0.02) / 1000;
-            this.dbClient.visitorSession.update({
-              where: { id: this.sessionIdNum },
-              data: {
-                totalInputTokens: { increment: promptTokens },
-                totalOutputTokens: { increment: completionTokens },
-                estimatedCost: { increment: voiceCost }
-              }
-            }).catch((err: any) => console.error('[RealtimeSessionManager] Failed to update VisitorSession token counts:', err));
-          }
-
           this.pendingTurnAudit = null;
+        }
+
+        if (this.tenantConfig && (usage || promptTokens > 0 || completionTokens > 0)) {
+          AiLogService.logRequest({
+            tenantId: this.tenantConfig.tenantId,
+            agentId: this.tenantConfig.agent.id,
+            visitorSessionId: this.sessionIdNum || undefined,
+            mode: 'voice',
+            userQuery: this.lastUserTurn || 'Realtime Voice Turn',
+            modelUsed: 'gpt-realtime-mini',
+            voiceUsed: this.selectedVoice,
+            promptTokens,
+            completionTokens,
+            latencyMs
+          }).then(() => {
+            // Re-check voice token allocation after the turn's usage is persisted
+            return TokenAllocationService.isModeQuotaDepleted(this.tenantConfig!.tenantId, 'voice');
+          }).then((status) => {
+            if (status && status.depleted && !this.isClosingGracefully) {
+              this.gracefulClose(
+                `Voice token limit reached (${status.used.toLocaleString()} / ${(status.limit ?? 0).toLocaleString()} tokens).`
+              );
+            }
+          }).catch(() => {});
+        }
+
+        if (this.sessionIdNum && (promptTokens > 0 || completionTokens > 0)) {
+          const voiceCost = (promptTokens * 0.01 + completionTokens * 0.02) / 1000;
+          this.dbClient.visitorSession.update({
+            where: { id: this.sessionIdNum },
+            data: {
+              totalInputTokens: { increment: promptTokens },
+              totalOutputTokens: { increment: completionTokens },
+              estimatedCost: { increment: voiceCost }
+            }
+          }).catch((err: any) => console.error('[RealtimeSessionManager] Failed to update VisitorSession token counts:', err));
         }
 
         // Auto-terminate and emit session.limit_reached to client after limit notice audio completes

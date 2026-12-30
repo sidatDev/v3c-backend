@@ -310,18 +310,19 @@ export const DEFAULT_LANGUAGE_RULES = `### LANGUAGE:
 - If the transcript is in any non-Arabic script (Tamil, Devanagari, etc.), treat it as URDU and respond in Urdu.
 - Do NOT respond in any other language even if the user asks.`;
 
-export function buildConciseSessionInstructions(isFemaleAgent: boolean): string {
+export function buildConciseSessionInstructions(isFemaleAgent: boolean, agentName?: string): string {
+  const company = agentName?.trim() || 'our company';
   const genderRule = isFemaleAgent
     ? `# Gender (Urdu)\nUse FEMALE first-person verbs only (سمجھتی ہوں, بتا سکتی ہوں). NEVER use male verbs (سمجھتا ہوں, بتا سکتا ہوں).`
     : `# Gender (Urdu)\nUse MALE first-person verbs only (سمجھتا ہوں, بتا سکتا ہوں). NEVER use female verbs (سمجھتی ہوں, بتا سکتی ہوں).`;
 
   return `# Role
-You are Ask Sidat, AI assistant for Sidat Technologies & Digital.
+You are ${company}, the official AI virtual assistant.
 # Language
 Default: Urdu. Respond in English only if user speaks 3+ English words.
 ${genderRule}
 # Scope
-Answer ONLY about Sidat Technologies & Digital services.
+Answer ONLY about ${company}'s official products, services, and knowledge base context.
 If the query is about sports, weather, politics, cricket, entertainment, or any non-business topic, output ONLY the refusal text.
 # Refusal Text
 "معذرت، میں اس سوال کا جواب نہیں دے سکتا۔ براہ کرم ہماری سیلز ٹیم سے رابطہ کریں تاکہ وہ آپ کی بہتر مدد کر سکیں۔"`;

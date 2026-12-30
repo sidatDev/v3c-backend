@@ -43,7 +43,46 @@ export default async function knowledgeBaseRoutes(fastify: FastifyInstance, opti
       orderBy: { createdAt: 'desc' }
     });
 
-    return { status: 'success', data: entries };
+    const entryIds = entries.map((e) => e.id);
+    const chunkStatsMap = new Map<number, { totalChunks: number; embeddedChunks: number }>();
+
+    if (entryIds.length > 0) {
+      const idList = entryIds.join(',');
+      const stats = await prisma.$queryRawUnsafe<
+        { entryId: number; total_chunks: number; embedded_chunks: number }[]
+      >(
+        `SELECT "entryId", count(*)::int AS total_chunks, count(embedding)::int AS embedded_chunks
+         FROM "DocumentChunk"
+         WHERE "entryId" IN (${idList})
+         GROUP BY "entryId"`
+      );
+      for (const s of stats) {
+        chunkStatsMap.set(Number(s.entryId), {
+          totalChunks: Number(s.total_chunks || 0),
+          embeddedChunks: Number(s.embedded_chunks || 0)
+        });
+      }
+    }
+
+    const enriched = entries.map((entry) => {
+      const st = chunkStatsMap.get(entry.id) || { totalChunks: 0, embeddedChunks: 0 };
+      const embeddingStatus =
+        st.totalChunks === 0
+          ? 'none'
+          : st.embeddedChunks === st.totalChunks
+          ? 'embedded'
+          : st.embeddedChunks === 0
+          ? 'missing'
+          : 'partial';
+      return {
+        ...entry,
+        totalChunks: st.totalChunks,
+        embeddedChunks: st.embeddedChunks,
+        embeddingStatus
+      };
+    });
+
+    return { status: 'success', data: enriched };
   });
 
   // @route   POST /api/kb/custom

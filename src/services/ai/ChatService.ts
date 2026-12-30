@@ -254,8 +254,15 @@ export class ChatService {
       /\b(it|other|others|this|that|also|more|cost|price|details|besides|difference|compare|dono|doosri|doosra|elawa|alawa|aur|batao|konsa|konsi|mazeed|pehla|dosra|teesra|farq|muqabla|دوسرا|دوسری|علاوہ|اور|بتاؤ|مزید|پہلا|تیسرا|فرق|مقابلہ|درمیان|ڈیفرنس)\b/i.test(message)
     );
 
+    const isGreeting =
+      /^(hi+|hello+|hey+|helo+|hlo+|salam|salaam|aoa|assalam\s*(o|u)?\s*alaikum|as\s*salam\s*(o|u)?\s*alaikum|wa\s*alaikum\s*(as)?salam|good\s*(morning|afternoon|evening)|thanks?|thank\s*you|shukriya|jazakallah|ok|okay|theek\s*hai|ji|han|haan|سلام|السلام\s*علیکم|وعلیکم\s*السلام|شکریہ|ٹھیک\s*ہے|جی|ہاں)$/i.test(
+        message.trim().replace(/[.!?,،؟]+$/g, '')
+      );
+
     let contextDirective: string;
-    if (retrievalResult.fallbackTriggered && !retrievalResult.contextText) {
+    if (isGreeting) {
+      contextDirective = `[CONVERSATIONAL GREETING]: Respond warmly and politely in ${language} as the AI assistant for ${agent.name} and ask how you can help them today.`;
+    } else if (retrievalResult.fallbackTriggered && !retrievalResult.contextText) {
       if (isFollowUp || hasServiceKeyword) {
         contextDirective = `[QUERY — GENERAL ASSISTANCE]: Answer the user's query naturally and accurately in ${language} regarding ${agent.name} products, services, and solutions.`;
       } else {

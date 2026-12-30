@@ -127,28 +127,32 @@ export async function checkWithJev(content: string, tenantId?: string, db?: Scop
  * or rejected with an immediate refusal response.
  */
 export async function decide(msg: V3CMessage): Promise<DecisionResult> {
-  const result = await checkWithJev(msg.content, msg.tenantId);
-  const tag = result.source === 'jev' ? '(jev)' : '(keyword fallback)';
-  const reason = result.isBusiness
-    ? result.source === 'jev'
-      ? 'jev_approved'
-      : 'business_related'
-    : result.source === 'jev'
-    ? 'jev_rejected'
-    : 'out_of_scope_keyword';
+  const cleaned = (msg.content || '').trim().toLowerCase().replace(/[.!?,،؟]+$/g, '');
+  const GREETING_PATTERN =
+    /^(hi+|hello+|hey+|helo+|hlo+|salam|salaam|aoa|assalam\s*(o|u)?\s*alaikum|as\s*salam\s*(o|u)?\s*alaikum|wa\s*alaikum\s*(as)?salam|good\s*(morning|afternoon|evening)|thanks?|thank\s*you|shukriya|jazakallah|ok|okay|theek\s*hai|ji|han|haan|سلام|السلام\s*علیکم|وعلیکم\s*السلام|شکریہ|ٹھیک\s*ہے|جی|ہاں)$/i;
 
-  if (result.isBusiness) {
-    console.log(`[ORCHESTRATOR] approve ${tag} messageId: ${msg.messageId} reason: ${reason}`);
+  if (GREETING_PATTERN.test(cleaned)) {
+    console.log(`[ORCHESTRATOR] approve (greeting) messageId: ${msg.messageId} reason: conversational_greeting`);
     return {
       approved: true,
-      reason,
+      reason: 'conversational_greeting',
     };
   }
 
-  console.log(`[ORCHESTRATOR] reject ${tag} messageId: ${msg.messageId} reason: ${reason}`);
+  // Jev removed from text orchestration to match voice pipeline (local ScopeGuard + RAG + LLM).
+  const isBusiness = ScopeGuard.isBusinessRelated(msg.content);
+  if (isBusiness) {
+    console.log(`[ORCHESTRATOR] approve (local) messageId: ${msg.messageId} reason: business_related`);
+    return {
+      approved: true,
+      reason: 'business_related',
+    };
+  }
+
+  console.log(`[ORCHESTRATOR] reject (local) messageId: ${msg.messageId} reason: out_of_scope_keyword`);
   return {
     approved: false,
-    reason,
+    reason: 'out_of_scope_keyword',
   };
 }
 
