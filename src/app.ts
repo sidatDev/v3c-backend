@@ -42,7 +42,15 @@ const allowedOrigins: (string | RegExp)[] = [
 ];
 
 if (process.env.ADMIN_PANEL_URL) {
-  allowedOrigins.push(process.env.ADMIN_PANEL_URL);
+  allowedOrigins.push(process.env.ADMIN_PANEL_URL.replace(/\/+$/, ''));
+}
+
+if (process.env.CORS_ALLOWED_ORIGINS) {
+  const extraOrigins = process.env.CORS_ALLOWED_ORIGINS
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  allowedOrigins.push(...extraOrigins);
 }
 
 app.register(cors, {

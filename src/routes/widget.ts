@@ -251,7 +251,7 @@ export default async function widgetRoutes(fastify: FastifyInstance, options: Fa
     });
 
     const publicKey = domain?.publicKey || 'demo-public-key-v3c';
-    const rawWidgetUrl = process.env.FRONTEND_URL || process.env.WIDGET_URL || 'http://localhost:5173';
+    const rawWidgetUrl = process.env.FRONTEND_URL || process.env.WIDGET_URL || 'https://v3c.sidattech.com';
     const widgetUrl = rawWidgetUrl.replace(/\/+$/, '');
 
     const embedScript = `<!-- V3C AI Voice & Chat Widget Embed -->
