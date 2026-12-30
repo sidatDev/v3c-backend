@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
 
 const APP_DATABASE_URL = process.env.DATABASE_URL_APP || 'postgres://v3c_app:app_124c068a4b48a4c2dfae18dd7a1f50832e2e8fd4ed3b2f4b@localhost:5433/v3c';

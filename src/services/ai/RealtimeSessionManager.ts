@@ -9,6 +9,7 @@ import { SecurityShieldService } from '../security/SecurityShieldService';
 import { StructuredLogger } from '../logger/StructuredLogger';
 import { VoiceAuditLogger, VoiceAuditRecord } from '../logger/VoiceAuditLogger';
 import { AiLogService } from '../logger/AiLogService';
+import { TokenAllocationService } from '../billing/TokenAllocationService';
 import { LeadQualificationService } from './LeadQualificationService';
 import {
   isNoisyTranscript, normalizeHindiToUrdu, detectDominantLanguage, computeThinkingDelay,
@@ -234,6 +235,20 @@ export class RealtimeSessionManager {
     }
 
     // ── Pre-flight Tenant Quota Check ───────────────────────────────────────
+    if (tenantId) {
+      const voiceStatus = await TokenAllocationService.isModeQuotaDepleted(tenantId, 'voice');
+      if (voiceStatus.depleted) {
+        console.warn(`[RealtimeSessionManager] Voice token limit reached for tenant ${tenantId} (${voiceStatus.used}/${voiceStatus.limit})`);
+        this.socket.send(JSON.stringify({
+          type: 'error',
+          message: `Your workspace has reached its allocated voice token limit (${voiceStatus.used.toLocaleString()} / ${(voiceStatus.limit ?? 0).toLocaleString()} tokens). Please contact your administrator.`
+        }));
+        this.cleanupTimers();
+        this.socket.close();
+        return;
+      }
+    }
+
     if (this.sessionIdNum) {
       const sessionCtx = await ConversationService.getSessionContext(this.dbClient, this.sessionIdNum, tenantId);
       this.dbSession = sessionCtx.dbSession;
@@ -458,6 +473,17 @@ export class RealtimeSessionManager {
               completionTokens,
               latencyMs: this.pendingTurnAudit.latencyMs
             });
+
+            // Re-check voice token allocation after turn completes
+            TokenAllocationService.isModeQuotaDepleted(this.tenantConfig.tenantId, 'voice')
+              .then((status) => {
+                if (status.depleted && !this.isClosingGracefully) {
+                  this.gracefulClose(
+                    `Voice token limit reached (${status.used.toLocaleString()} / ${(status.limit ?? 0).toLocaleString()} tokens).`
+                  );
+                }
+              })
+              .catch(() => {});
           }
 
           if (this.sessionIdNum) {

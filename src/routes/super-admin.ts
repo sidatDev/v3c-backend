@@ -3,6 +3,7 @@ import prisma from '../lib/prisma';
 import { protect } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
+import { TokenAllocationService } from '../services/billing/TokenAllocationService';
 
 export default async function superAdminRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
 
@@ -181,5 +182,95 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       .header('Content-Type', 'text/csv')
       .header('Content-Disposition', `attachment; filename="v3c-usage-report-${new Date().toISOString().split('T')[0]}.csv"`)
       .send(csvContent);
+  });
+
+  // @route   GET /api/super-admin/all-accounts
+  // @desc    List all user accounts and their tenants (restricted exclusively to admin@example.com)
+  fastify.get('/all-accounts', { preHandler: protect }, async (request, reply) => {
+    const email = request.user?.email?.toLowerCase();
+    if (email !== 'admin@example.com') {
+      throw new AppError('Access denied: This page is restricted to admin@example.com.', 403);
+    }
+
+    const [users, totalTenants, tokenMap] = await Promise.all([
+      prisma.user.findMany({
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          status: true,
+          createdAt: true,
+          lastLogin: true,
+          Tenant: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              status: true
+            }
+          }
+        }
+      }),
+      prisma.tenant.count(),
+      TokenAllocationService.getAllTenantsTokenMap()
+    ]);
+
+    const enrichedUsers = users.map((u) => {
+      const status = u.Tenant?.id ? tokenMap.get(u.Tenant.id) : undefined;
+      return {
+        ...u,
+        tokenUsage: status || {
+          tenantId: u.Tenant?.id || '',
+          text: { used: 0, limit: null, remaining: null, percent: 0, depleted: false },
+          voice: { used: 0, limit: null, remaining: null, percent: 0, depleted: false }
+        }
+      };
+    });
+
+    return {
+      status: 'success',
+      data: {
+        users: enrichedUsers,
+        totalUsers: enrichedUsers.length,
+        totalTenants
+      }
+    };
+  });
+
+  // @route   PUT /api/super-admin/tenants/:tenantId/token-allocation
+  // @desc    Allocate separate Text & Voice token limits for a tenant (admin@example.com only)
+  fastify.put('/tenants/:tenantId/token-allocation', { preHandler: protect }, async (request, reply) => {
+    const email = request.user?.email?.toLowerCase();
+    if (email !== 'admin@example.com') {
+      throw new AppError('Access denied: Only admin@example.com can allocate tokens.', 403);
+    }
+
+    const { tenantId } = request.params as { tenantId: string };
+    const body = (request.body || {}) as {
+      textTokenLimit?: number | null;
+      voiceTokenLimit?: number | null;
+    };
+
+    const tenant = await prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { id: true, name: true }
+    });
+    if (!tenant) {
+      throw new AppError('Tenant not found.', 404);
+    }
+
+    await TokenAllocationService.setAllocation(tenantId, {
+      textTokenLimit: body.textTokenLimit,
+      voiceTokenLimit: body.voiceTokenLimit
+    });
+
+    const updatedStatus = await TokenAllocationService.getTenantTokenStatus(tenantId);
+
+    return {
+      status: 'success',
+      data: updatedStatus
+    };
   });
 }

@@ -4,6 +4,7 @@ import { protect } from '../middleware/auth';
 import { parsePagination, formatPaginatedResponse } from '../utils/pagination';
 import { AppError } from '../middleware/error';
 import { applyTenantScope } from '../utils/tenantScope';
+import { TokenAllocationService } from '../services/billing/TokenAllocationService';
 
 export default async function aiLogsRoutes(fastify: FastifyInstance, options: FastifyPluginOptions) {
 
@@ -71,6 +72,27 @@ export default async function aiLogsRoutes(fastify: FastifyInstance, options: Fa
     ]);
 
     return formatPaginatedResponse(logs, total, { page, limit });
+  });
+
+  // @route   GET /api/ai-logs/usage
+  // @desc    Get current tenant's separate Text & Voice token usage and allocated limits
+  fastify.get('/usage', { preHandler: protect }, async (request, reply) => {
+    const user = request.user!;
+    const headerTenantId = (request.headers['x-tenant-id'] as string | undefined)?.trim();
+    const tenantId =
+      (user.role === 'super_admin' && headerTenantId) ||
+      user.activeTenantId ||
+      user.tenantId;
+
+    if (!tenantId) {
+      throw new AppError('Tenant context is required.', 400);
+    }
+
+    const status = await TokenAllocationService.getTenantTokenStatus(tenantId);
+    return {
+      status: 'success',
+      data: status
+    };
   });
 
   // @route   GET /api/ai-logs/:id

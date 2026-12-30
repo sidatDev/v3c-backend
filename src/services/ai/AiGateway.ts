@@ -3,6 +3,7 @@ import { StructuredLogger } from '../logger/StructuredLogger';
 import { AiLogService } from '../logger/AiLogService';
 import { MeteringService } from '../billing/MeteringService';
 import { XPayService } from '../billing/XPayService';
+import { TokenAllocationService } from '../billing/TokenAllocationService';
 import { ByokRouterService, ByokKeySource } from './ByokRouterService';
 import { ScopedPrismaClient } from '../../lib/prismaScoped';
 
@@ -37,6 +38,20 @@ export class AiGateway {
 
     // Phase 5 Hard Stop Enforcement: block LLM call if tenant token balance is 100% depleted
     if (request.tenantId) {
+      const modeStatus = await TokenAllocationService.isModeQuotaDepleted(request.tenantId, request.mode || 'chat');
+      if (modeStatus.depleted) {
+        console.warn(
+          `[AiGateway] Allocated ${request.mode || 'chat'} token limit reached for tenant ${request.tenantId} (${modeStatus.used}/${modeStatus.limit})`
+        );
+        return {
+          reply: `Your workspace has reached its allocated ${request.mode === 'voice' ? 'voice' : 'text'} token limit (${modeStatus.used.toLocaleString()} / ${(modeStatus.limit ?? 0).toLocaleString()} tokens). Please contact your administrator to increase your token allocation.`,
+          promptTokens: 0,
+          completionTokens: 0,
+          model: request.model || 'gpt-4o-mini',
+          keySource: 'platform_default'
+        };
+      }
+
       const depleted = await XPayService.isQuotaDepleted(request.tenantId);
       if (depleted) {
         console.warn(`[AiGateway] Hard-stop enforced: Token balance depleted for tenant ${request.tenantId}`);
