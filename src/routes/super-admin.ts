@@ -367,6 +367,14 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       if (existingTables.has('WidgetConfig')) await tx.widgetConfig.deleteMany({ where: { tenantId } });
 
       // 4. Delete agents, knowledge bases, integrations, billing & config
+      const adminProfiles = existingTables.has('AdminProfile')
+        ? await tx.adminProfile.findMany({
+            where: { OR: [{ tenantId }, { userId: { in: userIds } }] },
+            select: { id: true }
+          })
+        : [];
+      const adminProfileIds = adminProfiles.map((p) => p.id);
+
       if (existingTables.has('Agent')) await tx.agent.deleteMany({ where: { tenantId } });
       if (existingTables.has('KnowledgeBase')) await tx.knowledgeBase.deleteMany({ where: { tenantId } });
       if (existingTables.has('Integration')) await tx.integration.deleteMany({ where: { tenantId } });
@@ -375,7 +383,13 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       if (existingTables.has('Configuration')) await tx.configuration.deleteMany({ where: { tenantId } });
       if (existingTables.has('Invoice')) await tx.invoice.deleteMany({ where: { tenantId } });
       if (existingTables.has('PaymentIdempotencyLedger')) await tx.paymentIdempotencyLedger.deleteMany({ where: { tenantId } });
-      if (existingTables.has('PaymentMethod')) await tx.paymentMethod.deleteMany({ where: { tenantId } });
+      if (existingTables.has('PaymentMethod')) {
+        await tx.paymentMethod.deleteMany({
+          where: adminProfileIds.length > 0
+            ? { OR: [{ tenantId }, { adminProfileId: { in: adminProfileIds } }] }
+            : { tenantId }
+        });
+      }
       if (existingTables.has('Subscription')) await tx.subscription.deleteMany({ where: { OR: [{ tenantId }, { userId: { in: userIds } }] } });
       if (existingTables.has('Plan')) await tx.plan.deleteMany({ where: { tenantId } });
       if (existingTables.has('Product')) await tx.product.deleteMany({ where: { tenantId } });
