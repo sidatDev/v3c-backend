@@ -251,11 +251,12 @@ export default async function widgetRoutes(fastify: FastifyInstance, options: Fa
     });
 
     const publicKey = domain?.publicKey || 'demo-public-key-v3c';
-    const widgetUrl = process.env.ADMIN_PANEL_URL || 'http://localhost:3000';
+    const rawWidgetUrl = process.env.FRONTEND_URL || process.env.WIDGET_URL || 'http://localhost:5173';
+    const widgetUrl = rawWidgetUrl.replace(/\/+$/, '');
 
     const embedScript = `<!-- V3C AI Voice & Chat Widget Embed -->
 <script 
-  src="${widgetUrl}/widget.js" 
+  src="${widgetUrl}/embed.js" 
   data-public-key="${publicKey}"
   async>
 </script>`;
