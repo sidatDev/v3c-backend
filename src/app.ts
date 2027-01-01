@@ -12,6 +12,7 @@ import authRoutes from './routes/auth';
 import rolesRoutes from './routes/roles';
 import dashboardRoutes from './routes/dashboard';
 import conversationsRoutes from './routes/conversations';
+import contactsRoutes from './routes/contacts';
 import widgetRoutes from './routes/widget';
 import knowledgeBaseRoutes from './routes/knowledge-base';
 import integrationsRoutes from './routes/integrations';
@@ -117,6 +118,7 @@ app.register(secretsRoutes, { prefix: '/api/secrets' });
 app.register(dashboardRoutes, { prefix: '/api/dashboard' });
 
 app.register(conversationsRoutes, { prefix: '/api/conversations' });
+app.register(contactsRoutes, { prefix: '/api/contacts' });
 app.register(leadsRoutes, { prefix: '/api/leads' });
 app.register(widgetRoutes, { prefix: '/api/widget' });
 app.register(knowledgeBaseRoutes, { prefix: '/api/kb' });

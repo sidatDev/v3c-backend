@@ -88,10 +88,16 @@ export default async function aiLogsRoutes(fastify: FastifyInstance, options: Fa
       throw new AppError('Tenant context is required.', 400);
     }
 
-    const status = await TokenAllocationService.getTenantTokenStatus(tenantId);
+    const [status, topups] = await Promise.all([
+      TokenAllocationService.getTenantTokenStatus(tenantId),
+      TokenAllocationService.getTopupHistory(tenantId)
+    ]);
     return {
       status: 'success',
-      data: status
+      data: {
+        ...status,
+        topups
+      }
     };
   });
 

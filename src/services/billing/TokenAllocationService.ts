@@ -127,6 +127,77 @@ export class TokenAllocationService {
   }
 
   /**
+   * Add tokens like a mobile top-up (increments existing limit and logs a TokenTopup ledger row).
+   */
+  static async topUpAllocation(
+    tenantId: string,
+    input: {
+      textTokens?: number;
+      voiceTokens?: number;
+      note?: string;
+      allocatedBy?: string;
+    }
+  ): Promise<TenantTokenAllocation> {
+    const addText = Math.max(0, Math.floor(Number(input.textTokens || 0) || 0));
+    const addVoice = Math.max(0, Math.floor(Number(input.voiceTokens || 0) || 0));
+
+    const current = await this.getAllocation(tenantId);
+    const nextText = addText > 0 ? (current.textTokenLimit ?? 0) + addText : current.textTokenLimit;
+    const nextVoice = addVoice > 0 ? (current.voiceTokenLimit ?? 0) + addVoice : current.voiceTokenLimit;
+
+    if (addText > 0 || addVoice > 0) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TokenTopup" ("tenantId", "textTokens", "voiceTokens", "note", "allocatedBy", "createdAt")
+         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        tenantId,
+        addText,
+        addVoice,
+        input.note?.trim() || null,
+        input.allocatedBy || 'admin@example.com'
+      );
+    }
+
+    return this.setAllocation(tenantId, {
+      textTokenLimit: nextText,
+      voiceTokenLimit: nextVoice,
+    });
+  }
+
+  /**
+   * Get chronological top-up history (latest first) for a tenant.
+   */
+  static async getTopupHistory(tenantId: string): Promise<
+    Array<{
+      id: number;
+      tenantId: string;
+      textTokens: number;
+      voiceTokens: number;
+      note: string | null;
+      allocatedBy: string | null;
+      createdAt: string;
+    }>
+  > {
+    if (!tenantId) return [];
+    const rows = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT id, "tenantId", "textTokens", "voiceTokens", note, "allocatedBy", "createdAt"
+       FROM "TokenTopup"
+       WHERE "tenantId" = $1
+       ORDER BY "createdAt" DESC, id DESC
+       LIMIT 100`,
+      tenantId
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      tenantId: r.tenantId,
+      textTokens: Number(r.textTokens || 0),
+      voiceTokens: Number(r.voiceTokens || 0),
+      note: r.note || null,
+      allocatedBy: r.allocatedBy || null,
+      createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+    }));
+  }
+
+  /**
    * Sum real consumed tokens per mode ('chat' vs 'voice') from AiLog table.
    */
   static async getUsageByMode(tenantId: string): Promise<{ textUsed: number; voiceUsed: number }> {

@@ -95,7 +95,15 @@ export default async function conversationsRoutes(fastify: FastifyInstance, opti
           landingPage: session.landingPage,
           startedAt: session.startedAt,
           status: session.status,
-          ipAddress: session.ipAddress
+          ipAddress: session.ipAddress,
+          country: session.country,
+          browser: session.browser,
+          device: session.device,
+          utmSource: session.utmSource,
+          utmMedium: session.utmMedium,
+          utmCampaign: session.utmCampaign,
+          utmTerm: session.utmTerm,
+          utmContent: session.utmContent
         }
       };
     });

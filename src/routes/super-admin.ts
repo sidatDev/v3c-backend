@@ -240,7 +240,7 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
   });
 
   // @route   PUT /api/super-admin/tenants/:tenantId/token-allocation
-  // @desc    Allocate separate Text & Voice token limits for a tenant (admin@example.com only)
+  // @desc    Top up (add) or set separate Text & Voice token limits for a tenant (admin@example.com only)
   fastify.put('/tenants/:tenantId/token-allocation', { preHandler: protect }, async (request, reply) => {
     const email = request.user?.email?.toLowerCase();
     if (email !== 'admin@example.com') {
@@ -249,8 +249,10 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
 
     const { tenantId } = request.params as { tenantId: string };
     const body = (request.body || {}) as {
+      mode?: 'topup' | 'set';
       textTokenLimit?: number | null;
       voiceTokenLimit?: number | null;
+      note?: string;
     };
 
     const tenant = await prisma.tenant.findUnique({
@@ -261,16 +263,54 @@ export default async function superAdminRoutes(fastify: FastifyInstance, options
       throw new AppError('Tenant not found.', 404);
     }
 
-    await TokenAllocationService.setAllocation(tenantId, {
-      textTokenLimit: body.textTokenLimit,
-      voiceTokenLimit: body.voiceTokenLimit
-    });
+    if (body.mode === 'topup') {
+      await TokenAllocationService.topUpAllocation(tenantId, {
+        textTokens: Number(body.textTokenLimit || 0),
+        voiceTokens: Number(body.voiceTokenLimit || 0),
+        note: body.note,
+        allocatedBy: request.user?.email || 'admin@example.com'
+      });
+    } else {
+      await TokenAllocationService.setAllocation(tenantId, {
+        textTokenLimit: body.textTokenLimit,
+        voiceTokenLimit: body.voiceTokenLimit
+      });
+    }
 
-    const updatedStatus = await TokenAllocationService.getTenantTokenStatus(tenantId);
+    const [updatedStatus, topups] = await Promise.all([
+      TokenAllocationService.getTenantTokenStatus(tenantId),
+      TokenAllocationService.getTopupHistory(tenantId)
+    ]);
 
     return {
       status: 'success',
-      data: updatedStatus
+      data: {
+        ...updatedStatus,
+        topups
+      }
+    };
+  });
+
+  // @route   GET /api/super-admin/tenants/:tenantId/token-topups
+  // @desc    Get mobile-style token top-up history for a tenant (admin@example.com only)
+  fastify.get('/tenants/:tenantId/token-topups', { preHandler: protect }, async (request) => {
+    const email = request.user?.email?.toLowerCase();
+    if (email !== 'admin@example.com') {
+      throw new AppError('Access denied: Only admin@example.com can view top-up history.', 403);
+    }
+
+    const { tenantId } = request.params as { tenantId: string };
+    const [status, topups] = await Promise.all([
+      TokenAllocationService.getTenantTokenStatus(tenantId),
+      TokenAllocationService.getTopupHistory(tenantId)
+    ]);
+
+    return {
+      status: 'success',
+      data: {
+        ...status,
+        topups
+      }
     };
   });
 

@@ -503,7 +503,7 @@ ${snippets}`;
   // @desc    Submit visitor contact details (Lead capture)
   fastify.post('/lead', async (request, reply) => {
     try {
-      const { sessionId, agentId, publicKey, slug, name, email, phone, message } = request.body as {
+      const { sessionId, agentId, publicKey, slug, name, email, phone, message, metadata } = request.body as {
         sessionId?: number;
         agentId?: string;
         publicKey?: string;
@@ -512,6 +512,21 @@ ${snippets}`;
         email?: string;
         phone?: string;
         message?: string;
+        metadata?: {
+          browser?: string;
+          os?: string;
+          device?: string;
+          screenResolution?: string;
+          timezone?: string;
+          browserLanguage?: string;
+          referrer?: string;
+          landingPage?: string;
+          utmSource?: string;
+          utmMedium?: string;
+          utmCampaign?: string;
+          utmTerm?: string;
+          utmContent?: string;
+        };
       };
 
       console.log(`[PublicLead] Incoming lead submission: name="${name}", email="${email}", phone="${phone}", session="${sessionId}", slug="${slug}"`);
@@ -537,9 +552,112 @@ ${snippets}`;
         }
       }
 
-      const ipAddress = (request.headers['cf-connecting-ip'] as string) ||
-                        (request.headers['x-forwarded-for'] as string)?.split(',')[0].trim() ||
-                        request.ip;
+      const ipAddress =
+        (request.headers['cf-connecting-ip'] as string)?.trim() ||
+        (request.headers['x-forwarded-for'] as string)?.split(',')[0].trim() ||
+        (request.headers['x-real-ip'] as string)?.trim() ||
+        request.ip;
+
+      // Silent approximate location lookup (Cloudflare headers first, then IP GeoIP fallback with 1.5s timeout)
+      const cfCountry = (request.headers['cf-ipcountry'] as string)?.trim();
+      const cfCity = (request.headers['cf-ipcity'] as string)?.trim();
+      const cfRegion = (request.headers['cf-region'] as string)?.trim();
+      let approxLocation = [cfCity, cfRegion, cfCountry].filter(Boolean).join(', ');
+
+      const isPrivateIp =
+        !ipAddress ||
+        ipAddress === '127.0.0.1' ||
+        ipAddress === '::1' ||
+        ipAddress.startsWith('10.') ||
+        ipAddress.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(ipAddress);
+
+      let resolvedIp = ipAddress;
+      if (!cfCity || !cfCountry) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 2000);
+          // Primary: ip-api.com (returns clean IPv4 + city/region/country)
+          const geoUrl = isPrivateIp
+            ? 'http://ip-api.com/json/'
+            : `http://ip-api.com/json/${encodeURIComponent(ipAddress)}`;
+          const geoRes = await fetch(geoUrl, { signal: controller.signal });
+          clearTimeout(timer);
+          if (geoRes.ok) {
+            const geo = (await geoRes.json()) as any;
+            if (geo.status === 'success') {
+              const resolved = [geo.city, geo.regionName, geo.country]
+                .filter(Boolean)
+                .join(', ');
+              if (resolved) approxLocation = resolved;
+              if (isPrivateIp && geo.query) resolvedIp = String(geo.query);
+            }
+          }
+        } catch {
+          // Fallback: ipwho.is (keep IPv4 only when replacing loopback IP)
+          try {
+            const controller2 = new AbortController();
+            const timer2 = setTimeout(() => controller2.abort(), 2000);
+            const fallbackUrl = isPrivateIp
+              ? 'https://ipwho.is/'
+              : `https://ipwho.is/${encodeURIComponent(ipAddress)}`;
+            const geoRes2 = await fetch(fallbackUrl, { signal: controller2.signal });
+            clearTimeout(timer2);
+            if (geoRes2.ok) {
+              const geo2 = (await geoRes2.json()) as any;
+              if (geo2.success !== false) {
+                const resolved2 = [geo2.city, geo2.region, geo2.country]
+                  .filter(Boolean)
+                  .join(', ');
+                if (resolved2) approxLocation = resolved2;
+                if (isPrivateIp && geo2.ip && !String(geo2.ip).includes(':')) {
+                  resolvedIp = String(geo2.ip);
+                }
+              }
+            }
+          } catch {
+            // Never fail lead submission if both GeoIP providers are unreachable
+          }
+        }
+      }
+
+      const browserSummary = metadata
+        ? [metadata.browser, metadata.browserLanguage ? `lang:${metadata.browserLanguage}` : '']
+            .filter(Boolean)
+            .join(' | ')
+        : ((request.headers['user-agent'] as string) || '').slice(0, 120) || null;
+
+      const deviceSummary = metadata
+        ? [
+            metadata.device,
+            metadata.screenResolution ? `${metadata.screenResolution}` : '',
+            metadata.timezone ? `tz:${metadata.timezone}` : '',
+          ]
+            .filter(Boolean)
+            .join(' | ')
+        : null;
+
+      // Update VisitorSession with all silently captured metadata
+      if (visitorSessionId) {
+        await prisma.visitorSession.update({
+          where: { id: visitorSessionId },
+          data: {
+            ipAddress: resolvedIp || undefined,
+            country: approxLocation || undefined,
+            browser: browserSummary || undefined,
+            device: deviceSummary || undefined,
+            referrer: metadata?.referrer || undefined,
+            landingPage: metadata?.landingPage || undefined,
+            utmSource: metadata?.utmSource || undefined,
+            utmMedium: metadata?.utmMedium || undefined,
+            utmCampaign: metadata?.utmCampaign || undefined,
+            utmTerm: metadata?.utmTerm || undefined,
+            utmContent: metadata?.utmContent || undefined,
+          },
+        }).catch((metaErr: any) => {
+          console.warn('[PublicLead] Silent metadata save warning:', metaErr?.message || metaErr);
+        });
+      }
 
       const lead = await prisma.lead.create({
         data: {
@@ -563,7 +681,7 @@ ${snippets}`;
           email: email ? email.trim() : null,
           phone: phone ? phone.trim() : null,
           message: clientMessage,
-          ipAddress,
+          ipAddress: resolvedIp,
           tenantId,
           domainId: (agent as any)?.domainId || null,
           aiAgentId: agent.id,
@@ -571,6 +689,58 @@ ${snippets}`;
           visitorSessionId,
         }
       });
+
+      // Save full form + silent visitor details into Contact table (deduplicated by normalized phone number per tenant)
+      const normalizedPhoneDigits = phone ? phone.replace(/\D/g, '') : '';
+      let existingContactId: number | null = null;
+      if (normalizedPhoneDigits.length >= 6) {
+        const dupRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+          `SELECT id FROM "Contact" WHERE "tenantId" = $1 AND regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2 LIMIT 1`,
+          tenantId,
+          normalizedPhoneDigits
+        ).catch(() => []);
+        if (dupRows.length > 0) {
+          existingContactId = dupRows[0].id;
+        }
+      }
+
+      if (!existingContactId) {
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO "Contact" (
+            "tenantId", name, email, phone, message, "ipAddress", location, browser, device,
+            "screenResolution", timezone, "browserLanguage", referrer, "landingPage",
+            "utmSource", "utmMedium", "utmCampaign", "utmTerm", "utmContent",
+            "visitorSessionId", "createdAt", "updatedAt"
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9,
+            $10, $11, $12, $13, $14,
+            $15, $16, $17, $18, $19,
+            $20, NOW(), NOW()
+          )`,
+          tenantId,
+          name.trim(),
+          email ? email.trim() : null,
+          phone ? phone.trim() : null,
+          clientMessage,
+          resolvedIp || null,
+          approxLocation || null,
+          metadata?.browser || browserSummary || null,
+          metadata?.device || deviceSummary || null,
+          metadata?.screenResolution || null,
+          metadata?.timezone || null,
+          metadata?.browserLanguage || null,
+          metadata?.referrer || null,
+          metadata?.landingPage || null,
+          metadata?.utmSource || null,
+          metadata?.utmMedium || null,
+          metadata?.utmCampaign || null,
+          metadata?.utmTerm || null,
+          metadata?.utmContent || null,
+          visitorSessionId
+        ).catch((contactErr: any) => {
+          console.warn('[PublicLead] Contact table insert warning:', contactErr?.message || contactErr);
+        });
+      }
 
       if (visitorSessionId) {
         await prisma.conversation.updateMany({
